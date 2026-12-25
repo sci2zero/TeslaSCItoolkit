@@ -33,6 +33,7 @@ import os
 from pathlib import Path
 import re
 import threading
+import time
 from typing import Any, Iterable
 import webbrowser
 
@@ -92,18 +93,17 @@ def _text_rows(table: pd.DataFrame) -> list[dict]:
     return [{c: _text(v) for c, v in row.items()} for row in table.to_dict("records")]
 
 
-def _coordinate_pairs(columns: Iterable[str]) -> list[tuple[str, str]]:
-    """``(latitude, longitude)`` columns, recognised by name."""
-    names = list(columns)
-    pairs = []
-    for name in names:
-        candidates = [name.replace("lat", lon) for lon in ("long", "lon", "lng")] if "lat" in name else []
-        if name == "y":
-            candidates = ["x"]
-        partner = next((c for c in candidates if c in names), None)
-        if partner:
-            pairs.append((name, partner))
-    return pairs
+def _within(values: Iterable[str], limit: float) -> bool:
+    """Whether a column looks like coordinates. A few bad cells do not rule it out."""
+    numbers = [_as_float(v) for v in values if v]
+    return not numbers or 2 * sum(n is not None and abs(n) <= limit for n in numbers) > len(numbers)
+
+
+def _longitudes_by_name(latitude: str, columns: list[str]) -> list[str]:
+    if latitude == "y":
+        return ["x"] if "x" in columns else []
+    names = [latitude.replace("lat", lon) for lon in ("long", "lon", "lng")] if "lat" in latitude else []
+    return [name for name in names if name in columns]
 
 
 def read_table(path: Path) -> pd.DataFrame:
@@ -352,8 +352,14 @@ def _map_points(first: tuple, second: tuple) -> dict | None:
     return {"first": points[0], "second": points[1], "km": round(haversine_km(*points[0], *points[1]), 2)}
 
 
-def _find_longitude(latitude: str, grouped: dict, records: _Records, columns: list[str]) -> str | None:
-    """The column that gives the distance every geo conflict on ``latitude`` reports, if only one does."""
+def _fitting_longitudes(
+    latitude: str, grouped: dict, records: _Records, columns: list[str]
+) -> tuple[list[str], list[str]]:
+    """The columns that give the distance every geo conflict on ``latitude`` reports.
+
+    Any column whose values agree fits when the two longitudes are equal, so the columns that also
+    differ somewhere are returned again as the second list.
+    """
     points = []
     for (first, second), rows in grouped.items():
         for row in rows:
@@ -365,24 +371,45 @@ def _find_longitude(latitude: str, grouped: dict, records: _Records, columns: li
 
     fits, telling = [], []
     for column in columns:
-        if column == latitude:
-            continue
-        known = differ = 0
+        differ = 0
         for pair, lat, distance in points:
             lon = [_as_float(records.cell(record, column)) for record in pair]
             if None in lon:
                 continue
             if max(map(abs, lon)) > 360 or abs(haversine_km(lat[0], lon[0], lat[1], lon[1]) - distance) > 0.001:
                 break
-            known += 1
             differ += lon[0] != lon[1]
         else:
-            if known:
-                fits.append(column)
+            fits.append(column)
             if differ:
                 telling.append(column)
-    # Any column whose values agree gives the same distance when the two longitudes are equal.
-    return telling[0] if len(telling) == 1 else fits[0] if len(fits) == 1 else None
+    return fits, telling
+
+
+def _find_coordinates(
+    rows: list[dict], grouped: dict, records: _Records, columns: list[str]
+) -> list[tuple[str, str]]:
+    """``(latitude, longitude)`` columns, from the reported distances where there are any, or else by name."""
+    if records.rows:
+        values = {c: [row[c] for row in records.rows] for c in columns}
+    else:
+        values = {c: [] for c in columns}
+        for row in rows:
+            values[row["into_column"]] += [row["first_value"], row["second_value"]]
+    in_conflict = {row["into_column"] for row in rows if row["conflict_type"] == "geo_conflict"}
+
+    pairs = []
+    for latitude in columns:
+        named = [c for c in _longitudes_by_name(latitude, columns) if _within(values[c], 360)]
+        if latitude in in_conflict:
+            others = [c for c in columns if c != latitude and any(values[c])]
+            fits, telling = _fitting_longitudes(latitude, grouped, records, others)
+            named = telling if len(telling) == 1 else [c for c in named if c in fits]
+        elif not _within(values[latitude], 90):
+            continue
+        if named:
+            pairs.append((latitude, named[0]))
+    return pairs
 
 
 def build_review_items(
@@ -417,14 +444,7 @@ def build_review_items(
     else:
         named = [name for names in records._names for name in names.values()]
         columns = [c for c in dict.fromkeys(named + [row["into_column"] for row in rows]) if not c.startswith("_tesci_")]
-    coordinates = _coordinate_pairs(columns)
-    named = {c for c, _ in coordinates}
-    for latitude in dict.fromkeys(row["into_column"] for row in rows if row["conflict_type"] == "geo_conflict"):
-        if latitude not in named:
-            candidates = list(dict.fromkeys(columns + [row["into_column"] for row in rows]))
-            longitude = _find_longitude(latitude, grouped, records, candidates)
-            if longitude:
-                coordinates.append((latitude, longitude))
+    coordinates = _find_coordinates(rows, grouped, records, columns)
 
     items = []
     for (first_index, second_index), found in grouped.items():
@@ -900,7 +920,14 @@ def _replace_file(path: Path, write) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + ".tmp")
     write(tmp)
-    tmp.replace(path)
+    for wait in (0.05, 0.1, 0.2, None):
+        try:
+            return tmp.replace(path)
+        except PermissionError:
+            # Windows refuses while anything, such as a virus scanner, has the old file open.
+            if wait is None:
+                raise
+            time.sleep(wait)
 
 
 class ReviewSession:
@@ -926,7 +953,7 @@ class ReviewSession:
         annotations = load_annotations(annotations_path) if annotations_path else None
         self.items = build_review_items(conflicts, self.reconciled, self.sources, annotations)
         self._by_id = {item["id"]: item for item in self.items}
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self.load_decisions()
 
     def load_decisions(self) -> dict[str, dict]:
@@ -942,9 +969,11 @@ class ReviewSession:
 
     def decisions_for_page(self) -> dict[str, dict]:
         """The saved decisions, with the ones that no longer apply marked ``stale``."""
+        with self._lock:
+            decisions = self.load_decisions()
         return {
             pair: {**d, "stale": True} if pair in self._by_id and _is_stale(self._by_id[pair], d) else d
-            for pair, d in self.load_decisions().items()
+            for pair, d in decisions.items()
         }
 
     def save_decisions(self, changes: dict[str, dict | None]) -> dict[str, dict | None]:
@@ -987,7 +1016,9 @@ class ReviewSession:
     def export(self) -> dict:
         if self.reconciled is None or self.out_path is None:
             raise ValueError("Pass --reconciled to export a reviewed table.")
-        reviewed, summary = apply_review_decisions(self.reconciled, self.items, self.load_decisions(), self.sources)
+        with self._lock:
+            decisions = self.load_decisions()
+        reviewed, summary = apply_review_decisions(self.reconciled, self.items, decisions, self.sources)
 
         def write(path: Path) -> None:
             # Fixed so that every platform writes the same bytes. With "\n", Python before 3.13 leaves a

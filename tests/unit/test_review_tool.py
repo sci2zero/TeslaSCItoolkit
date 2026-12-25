@@ -375,6 +375,17 @@ def test_a_large_cluster_can_be_cut():
     assert [members[7]] in groups
 
 
+def test_only_columns_holding_coordinates_are_paired_by_name():
+    first = pd.DataFrame({"title": ["A"], "lat": [10.0], "lon": [20.0], "long": ["short"], "y": [1], "x": ["left"]})
+    second = pd.DataFrame({"title": ["A"], "lat": [50.0], "lon": [60.0], "long": ["longer"], "y": [2], "x": ["right"]})
+    geo = {"into_": "lat", "from_": "lat", "similarity": {"scorer": "geo", "within": 5, "longitude": {"into_": "lon", "from_": "lon"}}}
+    reconciled, items, sources = _merge(first, second, [{**TITLE, "from_": "title"}, geo], [_pair(0, 0)])
+    assert items[0]["coordinates"] == [["lat", "lon"]]
+    pick = {"action": "custom", "fields": {"lat": {"choice": "second"}, "y": {"choice": "second"}}}
+    table, _ = apply_review_decisions(reconciled, items, {"0-0": pick}, sources)
+    assert table[["lat", "lon", "long", "y", "x"]].values.tolist() == [["50.0", "60.0", "short", "2", "left"]]
+
+
 def test_a_shared_longitude_does_not_pair_an_unrelated_column():
     first = pd.DataFrame({"title": ["A", "B"], "samples": [3, 8], "coord_y": [10.0, 40.0], "coord_x": [20.0, 30.0]})
     second = pd.DataFrame({"name": ["A", "B"], "samples": [3, 9], "coord_y": [50.0, 60.0], "coord_x": [20.0, 70.0]})
@@ -610,6 +621,18 @@ def test_server_saves_every_action_and_a_restart_finds_them(server, merged):
 
 def test_parallel_saves_all_reach_the_file(merged):
     session = _session(merged)
+    done = threading.Event()
+    failures = []
+
+    def read():
+        while not done.is_set():
+            try:
+                session.decisions_for_page()
+            except Exception as e:  # noqa: BLE001 - reported by the assertion below
+                failures.append(e)
+
+    reader = threading.Thread(target=read)
+    reader.start()
     threads = [
         threading.Thread(target=session.save_decisions, args=({pair: {"comment": f"{pair} {n}"}},))
         for n in range(10)
@@ -619,6 +642,9 @@ def test_parallel_saves_all_reach_the_file(merged):
         t.start()
     for t in threads:
         t.join()
+    done.set()
+    reader.join()
+    assert not failures
     assert set(session.load_decisions()) == {"0-0", "1-1", "2-2"}
 
 
