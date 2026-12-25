@@ -120,7 +120,9 @@ def _matches_conflicts(sources: list[pd.DataFrame], conflicts: pd.DataFrame) -> 
         for pos, name, expected in zip(conflicts[index], conflicts[column], conflicts[value]):
             if name not in table.columns or int(pos) >= len(table):
                 return False
-            if not _same(table[name].iat[int(pos)], expected):
+            value = table[name].iat[int(pos)]
+            # Next to decimals, the conflicts file has a long whole number rounded to a float.
+            if not _same(value, expected) and (_as_float(value) is None or _as_float(value) != _as_float(expected)):
                 return False
     return True
 
@@ -300,6 +302,19 @@ class _Records:
 
     def cell(self, record: Record, column: str) -> str | None:
         """The value a source record had in a column, or None when it cannot be told."""
+        value = self._look_up(record, column)
+        n = self.row_of.get(record)
+        if value is None and n is not None and len(self.members[n]) == 2 and column in self.rows[n]:
+            (other,) = (r for r in self.members[n] if r != record)
+            others = self._look_up(other, column)
+            if others is not None and not _same(others, self.rows[n][column]):
+                return self.rows[n][column]
+        return value
+
+    def _look_up(self, record: Record, column: str) -> str | None:
+        side, pos = record
+        if self.sources and column in self._source_columns[side]:
+            return self.styled(column, _text(self.sources[side][self._source_columns[side][column]].iat[pos]))
         if (record, column) in self.known:
             return self.styled(column, self.known[record, column])
         n = self.row_of.get(record)
@@ -307,13 +322,8 @@ class _Records:
             return self.rows[n][column] if column in self.rows[n] else None
         if not self.sources:
             return None
-        side, pos = record
-        source_column = self._source_columns[side].get(column)
-        table = self.sources[side]
-        if source_column is None:
-            unplaced = self._possible.get(column, []) if side == 1 else []
-            return None if any(_text(table[c].iat[pos]) for c in unplaced) else ""
-        return self.styled(column, _text(table[source_column].iat[pos]))
+        unplaced = self._possible.get(column, []) if side == 1 else []
+        return None if any(_text(self.sources[side][c].iat[pos]) for c in unplaced) else ""
 
     def styled(self, column: str, value: str) -> str:
         """Write a whole number the way the rest of the column does, as ``2015`` or ``2015.0``."""
@@ -389,7 +399,8 @@ def build_review_items(
     missing = [c for c in CONFLICT_COLUMNS if c not in conflicts.columns]
     if missing:
         raise ValueError(f"Not a conflicts file, missing columns: {', '.join(missing)}.")
-    rows = _text_rows(conflicts)
+    # The bookkeeping of an earlier merge is not data, though merge compares it like any other column.
+    rows = [row for row in _text_rows(conflicts) if not row["into_column"].startswith("_tesci_")]
     records = _Records(reconciled, sources)
     records.name_source_columns({row["from_column"]: row["into_column"] for row in rows})
     for row in rows:
@@ -404,7 +415,7 @@ def build_review_items(
         columns = records.columns
     else:
         named = [name for names in records._names for name in names.values()]
-        columns = list(dict.fromkeys(named + [row["into_column"] for row in rows]))
+        columns = [c for c in dict.fromkeys(named + [row["into_column"] for row in rows]) if not c.startswith("_tesci_")]
     coordinates = _coordinate_pairs(columns)
     named = {c for c, _ in coordinates}
     for latitude in dict.fromkeys(row["into_column"] for row in rows if row["conflict_type"] == "geo_conflict"):
@@ -440,8 +451,8 @@ def build_review_items(
             {
                 "column": row["into_column"],
                 "from_column": row["from_column"],
-                "first": records.styled(row["into_column"], row["first_value"]),
-                "second": records.styled(row["into_column"], row["second_value"]),
+                "first": records.cell(first, row["into_column"]),
+                "second": records.cell(second, row["into_column"]),
                 "merged": merged_row.get(row["into_column"], ""),
                 "conflict_type": row["conflict_type"],
                 "similarity_or_distance": row["similarity_or_distance"],
@@ -449,7 +460,7 @@ def build_review_items(
             for row in found
         ]
         ids = [head["first_id"], head["second_id"]]
-        fingerprint = _digest([[_key(i) for i in ids], [[f["column"], _key(f["first"]), _key(f["second"])] for f in fields]])
+        fingerprint = _digest([[_key(i) for i in ids], [[row["into_column"], _key(row["first_value"]), _key(row["second_value"])] for row in found]])
         rows_now = [] if all(ids) or not records.rows else [records.rows[records.row_of[r]] for r in (first, second)]
         conflicting = {f["column"]: f for f in fields}
 
@@ -509,22 +520,26 @@ def build_review_items(
     return items
 
 
+class RefusedDecision(ValueError):
+    """A decision that would be refused again if it were sent again."""
+
+
 def validate_decision(decision: Any) -> None:
     if not isinstance(decision, dict):
-        raise ValueError("A decision must be an object.")
+        raise RefusedDecision("A decision must be an object.")
     action = decision.get("action") or ""
     if action and action not in ACTIONS:
-        raise ValueError(f'Unknown action "{action}". Use one of {", ".join(ACTIONS)}.')
+        raise RefusedDecision(f'Unknown action "{action}". Use one of {", ".join(ACTIONS)}.')
     if not isinstance(decision.get("comment") or "", str):
-        raise ValueError("A comment must be text.")
+        raise RefusedDecision("A comment must be text.")
     fields = decision.get("fields") or {}
     if not isinstance(fields, dict):
-        raise ValueError('"fields" must map a column to a choice.')
+        raise RefusedDecision('"fields" must map a column to a choice.')
     for column, field in fields.items():
         if not isinstance(field, dict) or field.get("choice") not in FIELD_CHOICES:
-            raise ValueError(f'Column "{column}": the choice must be one of {", ".join(FIELD_CHOICES)}.')
+            raise RefusedDecision(f'Column "{column}": the choice must be one of {", ".join(FIELD_CHOICES)}.')
         if field["choice"] == "custom" and not isinstance(field.get("value"), (str, int, float)):
-            raise ValueError(f'Column "{column}": a custom choice needs a value.')
+            raise RefusedDecision(f'Column "{column}": a custom choice needs a value.')
 
 
 def _digest(content: Any) -> str:
@@ -912,14 +927,14 @@ class ReviewSession:
             saved: dict[str, dict | None] = {}
             for pair, change in changes.items():
                 if pair not in self._by_id:
-                    raise ValueError(f'There is no pair "{pair}" in this review.')
+                    raise RefusedDecision(f'There is no pair "{pair}" in this review.')
                 if change is None:
                     decisions.pop(pair, None)
                     saved[pair] = None
                     continue
                 validate_decision(change)
                 if _is_stale(self._by_id[pair], change):
-                    raise ValueError("this page shows an earlier merge. Reload it.")
+                    raise RefusedDecision("this page shows an earlier merge. Reload it.")
                 entry = dict(decisions.get(pair) or {})
                 if _is_stale(self._by_id[pair], entry):
                     entry = {}
@@ -1015,10 +1030,10 @@ def make_server(session: ReviewSession, port: int = DEFAULT_PORT) -> ThreadingHT
         def _answer(self, action) -> None:
             try:
                 result = action()
-            except (ValueError, TypeError, AttributeError) as e:
+            except RefusedDecision as e:
                 self._send(400, {"error": str(e)})
-            except OSError as e:
-                self._send(500, {"error": f"{type(e).__name__}: {e}"})
+            except Exception as e:  # noqa: BLE001 - the page has to show whatever went wrong
+                self._send(500, {"error": str(e) if isinstance(e, ValueError) else f"{type(e).__name__}: {e}"})
             else:
                 self._send(200, result)
 

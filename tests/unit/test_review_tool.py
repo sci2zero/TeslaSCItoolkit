@@ -452,6 +452,30 @@ def test_a_page_from_an_earlier_merge_cannot_save(merged):
     assert session.save_decisions({"0-0": {"action": "", **current}}) == {"0-0": None}
 
 
+def test_long_whole_numbers_survive_a_rounded_conflicts_file(tmp_path):
+    first = pd.DataFrame({"title": ["One"], "code": [12345678901234567], "size": [1.5]})
+    second = pd.DataFrame({"name": ["One"], "code": [12345678901234999], "size": [1.7]})
+    reconciled, conflicts, _ = reconcile_and_audit(first, second, [TITLE], [_pair(0, 0)], column_distance)
+    for name, table in {"first": first, "second": second, "r": reconciled, "c": conflicts}.items():
+        table.to_csv(tmp_path / f"{name}.csv", index=False)
+    conflicts, reconciled = read_table(tmp_path / "c.csv"), read_table(tmp_path / "r.csv")
+    assert "e+16" in conflicts["first_value"].iat[0]
+    sources = load_sources([tmp_path / "first.csv", tmp_path / "second.csv"], conflicts, reconciled)
+    items = build_review_items(conflicts, reconciled, sources)
+    table, _ = apply_review_decisions(reconciled, items, {"0-0": {"action": "keep_second"}}, sources)
+    assert table["code"].tolist() == ["12345678901234999"]
+
+
+def test_the_bookkeeping_of_an_earlier_merge_is_not_reviewed():
+    first = pd.DataFrame({"title": ["One"], "year": [1], "_tesci_source": ["first"], "_tesci_first_index": [4]})
+    second = pd.DataFrame({"title": ["One"], "year": [2], "_tesci_source": ["cluster"], "_tesci_first_index": [7]})
+    columns = [{**TITLE, "from_": "title"}]
+    reconciled, items, sources = _merge(first, second, columns, [_pair(0, 0, "potential")])
+    assert [f["column"] for f in items[0]["fields"]] == ["year"]
+    table, _ = apply_review_decisions(reconciled, items, {"0-0": {"action": "keep_second"}}, sources)
+    assert table[["year", "_tesci_source", "_tesci_first_index"]].values.tolist() == [["2", "both", "0"]]
+
+
 def test_a_failed_export_keeps_the_previous_file(merged, monkeypatch):
     session = _session(merged)
     session.export()
@@ -567,6 +591,14 @@ def test_server_rejects_an_unknown_action(server):
     with pytest.raises(urllib.error.HTTPError) as refused:
         _request(f"{server}/api/decision", {"0-0": {"action": "delete"}})
     assert refused.value.code == 400
+
+
+def test_an_unreadable_decisions_file_is_not_the_fault_of_the_decision(server, merged):
+    merged["decisions"].write_text("{", encoding="utf-8")
+    with pytest.raises(urllib.error.HTTPError) as failed:
+        _request(f"{server}/api/decision", {"0-0": {"action": "unsure"}})
+    assert failed.value.code == 500
+    assert merged["decisions"].read_text(encoding="utf-8") == "{"
 
 
 def _review(paths, *extra):

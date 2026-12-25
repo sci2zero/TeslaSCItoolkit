@@ -63,12 +63,19 @@ const name=i=>[i.first_id,i.second_id].map(v=>v||'').join('')?`${i.first_id||'ro
 const chip=i=>{const s=status(i);return `<span class="chip ${TONE[s]||'none'}">${s==='todo'?'To do':LABEL[s]}</span>`};
 const cfChip=c=>c?`<span class="chip ${{high:'good',medium:'warn',low:'bad'}[c]||'none'}">${esc(c)}</span>`:'';
 function toast(t,ms=3500){const e=$('#toast');e.textContent=t;e.style.display='block';clearTimeout(e._t);e._t=setTimeout(()=>e.style.display='none',ms)}
-async function call(url,body){const r=await fetch(url,body===undefined?{}:{method:'POST',keepalive:JSON.stringify(body).length<60000,headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
- const j=await r.json();if(!r.ok)throw Error(j.error||r.statusText);return j}
-function send(changes){const at={};busy++;for(const id in changes)at[id]=rev[id]=(rev[id]||0)+1;
- queue=queue.then(async()=>{try{Object.entries(await call('/api/decision',changes)).forEach(([id,d])=>{if(rev[id]!==at[id])return;d?dec[id]=d:delete dec[id];refresh(byId[id])});failing=false;if(changes[view[cur]?.id]!==undefined)saved('Saved')}
- catch(e){failing=true;if(changes[view[cur]?.id]!==undefined)saved('Not saved');toast('Not saved, trying again: '+e.message,8000);
- for(const id in changes)if(rev[id]===at[id])pending[id]=changes[id];clearTimeout(timer);timer=setTimeout(flush,4000)}busy--;progress()});return queue}
+async function call(url,body){const data=body===undefined?null:new TextEncoder().encode(JSON.stringify(body));
+ const r=await fetch(url,data?{method:'POST',keepalive:data.length<30000,headers:{'Content-Type':'application/json'},body:data}:{});
+ const j=await r.json();if(!r.ok)throw Object.assign(Error(j.error||r.statusText),{status:r.status});return j}
+async function save(changes,at){const ids=Object.keys(changes),here=ids.includes(view[cur]?.id);
+ try{const got=await call('/api/decision',changes);failing=false;
+  for(const id of ids)if(rev[id]===at[id]){got[id]?dec[id]=got[id]:delete dec[id];refresh(byId[id])}
+  if(here)saved('Saved')}
+ catch(e){if(e.status===400&&ids.length>1){for(const id of ids)await save({[id]:changes[id]},at);return}
+  if(e.status===400){toast('Not saved: '+e.message,8000);if(rev[ids[0]]===at[ids[0]]){delete dec[ids[0]];refresh(byId[ids[0]]);if(here)draw()}return}
+  failing=true;if(here)saved('Not saved');toast('Not saved, trying again: '+e.message,8000);
+  for(const id of ids)if(rev[id]===at[id])pending[id]=changes[id];clearTimeout(timer);timer=setTimeout(flush,4000)}}
+function send(changes){const at={};for(const id in changes)at[id]=rev[id]=(rev[id]||0)+1;busy++;
+ return queue=queue.then(()=>save(changes,at)).then(()=>{busy--;progress()})}
 function flush(){clearTimeout(timer);timer=null;if(!Object.keys(pending).length)return queue;const p=pending;pending={};return send(p)}
 function saved(t){const e=$('#sv');if(e)e.textContent=t}
 function edit(i,change,now){const old=live(i)||{comment:dec[i.id]?.comment||''};
@@ -138,9 +145,9 @@ $('#q').oninput=$('#ftype').onchange=$('#fst').onchange=$('#fcf').onchange=()=>{
 $('#list').onclick=e=>{const r=e.target.closest('.item');if(r)show(+r.dataset.n)};
 $('#bulk').onclick=async()=>{const a=$('#bulkto').value,to=i=>a==='suggested'?(LABEL[i.annotation?.suggested_action]&&i.annotation.suggested_action!=='custom'?i.annotation.suggested_action:null):a;
  const hit=view.filter(to);if(!hit.length)return toast('None of the shown pairs has a suggestion to accept.');
- const over=hit.filter(i=>status(i)!=='todo').length,join=hit.filter(i=>!i.joined&&['keep_first','keep_second'].includes(to(i))).length,split=hit.filter(i=>i.joined&&to(i)==='keep_both').length;
- if(!confirm(`Decide ${hit.length} pair${hit.length>1?'s':''}?`+(over?`\n${over} already decided will be replaced.`:'')+(join?`\n${join} will be joined into one row.`:'')+(split?`\n${split} will be split into two rows.`:'')+'\nComments are kept.'))return;
- await flush();if(Object.keys(pending).length)return toast('Nothing applied: an earlier decision is not saved yet.',8000);await send(Object.fromEntries(hit.map(i=>[i.id,{action:to(i),fields:{},fingerprint:i.fingerprint,records:i.records}])));filter();show(cur)};
+ const over=hit.filter(i=>status(i)!=='todo').length,join=hit.filter(i=>!i.joined&&['keep_first','keep_second'].includes(to(i))).length,old=hit.filter(i=>dec[i.id]&&!live(i)).length,split=hit.filter(i=>i.joined&&to(i)==='keep_both').length;
+ if(!confirm(`Decide ${hit.length} pair${hit.length>1?'s':''}?`+(over?`\n${over} already decided will be replaced.`:'')+(join?`\n${join} will be joined into one row.`:'')+(split?`\n${split} will be split into two rows.`:'')+(old?`\n${old} had a decision on other values, which is dropped with its comment.`:'')+'\nOther comments are kept.'))return;
+ await flush();if(Object.keys(pending).length)return toast('Nothing applied: an earlier decision is not saved yet.',8000);for(const i of hit)pending[i.id]=dec[i.id]={action:to(i),fields:{},comment:live(i)?.comment||'',fingerprint:i.fingerprint,records:i.records};await flush();filter();show(cur)};
 $('#export').onclick=async()=>{await flush();if(Object.keys(pending).length)return toast('Not exported: some decisions are not saved yet.',8000);try{const r=await call('/api/export',{});toast(`Wrote ${r.out}: ${r.rows} rows, ${r.not_reviewed} pairs not reviewed`+(r.contradictions?`, ${r.contradictions} contradictory decisions`:'')+(r.columns_not_restored.length?`. On split rows, ${r.columns_not_restored.join(', ')} may hold the other record's value${META.hasSources?'':'; pass --src to restore them'}`:''),9000)}catch(e){toast('Export failed: '+e.message,9000)}};
 addEventListener('pagehide',flush);addEventListener('beforeunload',e=>{flush();if(failing||busy)e.preventDefault()});
 addEventListener('keydown',e=>{if(e.ctrlKey||e.metaKey||e.altKey)return;if(['TEXTAREA','INPUT','SELECT'].includes(document.activeElement.tagName)){if(e.key==='Escape')document.activeElement.blur();return}
