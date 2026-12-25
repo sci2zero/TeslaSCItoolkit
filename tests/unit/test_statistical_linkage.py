@@ -463,3 +463,14 @@ def test_blank_ids_never_match_a_label(tmp_path):
     rows, _ = _match_labels_to_candidates(features, df, df, path, "id", "id")
 
     assert len(rows) == 0
+
+
+@pytest.mark.parametrize(("matches", "warns"), [(5, True), (50, False)])
+def test_label_free_matching_warns_when_matches_are_rare(caplog, matches, warns):
+    rng = np.random.default_rng(1)
+    unrelated = np.column_stack([rng.integers(0, 2, 80), rng.integers(0, 2, 80), rng.random(80) < 0.1])
+    levels = np.vstack([[[3, 3, 1]] * matches, unrelated]).astype(int)
+
+    fit_fellegi_sunter_em(levels, [4, 4, 2])
+
+    assert ("matches are this rare" in caplog.text) == warns

@@ -14,7 +14,7 @@ def similarity_cli():
     "--src",
     default=None,
     multiple=True,
-    help="Path to the the data sources",
+    help="Path to a data source. Give one to deduplicate it against itself, or two or more to merge them",
 )
 @click.option(
     "-d",
@@ -25,7 +25,7 @@ def similarity_cli():
 )
 @similarity_cli.command()
 def merge(src, dest):
-    """Merge datasets using similarity matching"""
+    """Merge datasets, or deduplicate a single one, using similarity matching"""
     sources = src
     if sources is None or len(sources) == 0:
         raise click.UsageError("At least one source path must be specified")
@@ -44,7 +44,7 @@ def merge(src, dest):
     required=True,
     multiple=True,
     type=click.Path(exists=True, path_type=Path),
-    help="Two data source paths (--src <into_side> --src <from_side>)",
+    help="Data source paths (--src <into_side> --src <from_side>), or one to deduplicate",
 )
 @click.option(
     "-o",
@@ -84,13 +84,14 @@ def merge(src, dest):
 @similarity_cli.command()
 def train(src, out, active_band_size, labels_path, top_k, l2_penalty):
     """Export an active-band labelling queue or train a compact linear matcher."""
-    if len(src) != 2:
-        raise click.UsageError("Provide exactly two sources: --src <into_side> --src <from_side>.")
+    if len(src) not in (1, 2):
+        raise click.UsageError("Provide one source, or two: --src <into_side> --src <from_side>.")
     if (active_band_size is None) == (labels_path is None):
         raise click.UsageError("Specify exactly one of --active-band N or --labels <path>.")
     summary = similarity.train_model_or_active_band(
         first_src=src[0],
-        second_src=src[1],
+        second_src=src[-1],
+        self_dedup=len(src) == 1,
         out_path=out,
         labels_path=labels_path,
         active_band_size=active_band_size,

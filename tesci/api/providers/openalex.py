@@ -2,29 +2,55 @@ import requests
 import pandas as pd
 import time
 
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 from pathlib import Path
 from tesci.scripts.context import Config, DataSource
+
+
+# Cursor pages overlap or skip records unless the order is total. OpenAlex breaks ties on
+# publication_date by work id; it rejects "sort=id".
+DEFAULT_SORT = "publication_date:asc"
+
+
+def _paginated_url(url: str) -> str:
+    """Add the cursor, and a stable sort order when the query does not set one."""
+    parsed = urlparse(url)
+    params = parse_qs(parsed.query, keep_blank_values=True)
+    extra = []
+    if "cursor" not in params:
+        extra.append("cursor=*")
+    # Other entities, such as authors, have no publication date to sort by.
+    if "sort" not in params and parsed.path.rstrip("/").endswith("/works"):
+        extra.append(f"sort={DEFAULT_SORT}")
+    if not extra:
+        return url
+    separator = "&" if params else "?"
+    return url.rstrip("?&") + separator + "&".join(extra)
+
+
+def drop_repeated_works(df: pd.DataFrame) -> pd.DataFrame:
+    """Keep the first row of each work id, and every row without one."""
+    if "id" not in df.columns:
+        return df
+    repeated = df["id"].notna() & df["id"].duplicated()
+    unique = df[~repeated].reset_index(drop=True)
+    if len(unique) < len(df):
+        print(f"Removed {len(df) - len(unique)} repeated work ids.")
+    return unique
 
 
 def download(download_config: Config, dest: Path | None = None):
     url = download_config.get("url")
     if url is None:
         raise ValueError("No URL provided in the download configuration")
-    parsed_url = urlparse(url)
-
-    if parsed_url.query is None:
-        url += "?cursor=*"
-    else:
-        url += "&cursor=*" if "cursor=" not in parsed_url.query else ""
-
-    if "mailto" not in parsed_url.query:
+    if "mailto" not in urlparse(url).query:
         print(
             "Warning: mailto query parameter not found in the URL, API rate limiting may apply.\n"
             "Consider adding your email address to the URL."
         )
 
+    url = _paginated_url(url)
     print(f"Downloading data from {url} to {dest}")
     next_cursor = "*"
     df = pd.DataFrame()
@@ -33,13 +59,17 @@ def download(download_config: Config, dest: Path | None = None):
         url_with_cursor = url.replace("cursor=*", f"cursor={next_cursor}")
         response = requests.get(url_with_cursor)
         if response.status_code != 200:
-            raise ValueError(f"Failed to download data from {url_with_cursor}")
+            raise ValueError(
+                f"Failed to download data from {url_with_cursor} "
+                f"(HTTP {response.status_code}): {response.text[:300]}"
+            )
         data = response.json()
         df = append_download_response(data, df)
         next_cursor = data["meta"].get("next_cursor", None)
     end = time.time()
     elapsed = end - start
     print("Downloaded and flattened data in {:.2f} seconds".format(elapsed))
+    df = drop_repeated_works(df)
     dest = dest or download_config.get("dest")
     if dest is None:
         raise ValueError("Expected destionation path to be provided in the download configuration")
