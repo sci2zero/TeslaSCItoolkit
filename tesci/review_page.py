@@ -53,11 +53,11 @@ textarea{width:100%;min-height:70px}
 <script>
 const META=__META__,LABEL={keep_first:'Keep first',keep_second:'Keep second',keep_both:'Keep both',custom:'Custom',unsure:'Unsure'};
 const TONE={keep_first:'good',keep_second:'good',keep_both:'good',custom:'good',unsure:'warn'},BAR={keep_first:'#1d7a4a',keep_second:'#3f9d6c',custom:'#69bd90',keep_both:'#4d7fc0',unsure:'#c98a2b'};
-let items=[],dec={},view=[],cur=0,map=null,pending={},timer=null,queue=Promise.resolve();
+let items=[],byId={},dec={},view=[],cur=0,map=null,pending={},rev={},failing=false,timer=null,queue=Promise.resolve();
 const $=s=>document.querySelector(s),$$=s=>[...document.querySelectorAll(s)];
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>'&#'+c.charCodeAt(0)+';');
 const words=s=>s.replace(/_/g,' ');
-const live=i=>{const d=dec[i.id];return d&&(!d.fingerprint||d.fingerprint===i.fingerprint)?d:null};
+const live=i=>{const d=dec[i.id];return d&&['fingerprint','records'].every(k=>!d[k]||!i[k]||d[k]===i[k])?d:null};
 const status=i=>live(i)?.action||'todo';
 const name=i=>[i.first_id,i.second_id].map(v=>v||'').join('')?`${i.first_id||'row '+(i.first_index+1)} / ${i.second_id||'row '+(i.second_index+1)}`:`Rows ${i.first_index+1} and ${i.second_index+1}`;
 const chip=i=>{const s=status(i);return `<span class="chip ${TONE[s]||'none'}">${s==='todo'?'To do':LABEL[s]}</span>`};
@@ -65,13 +65,15 @@ const cfChip=c=>c?`<span class="chip ${{high:'good',medium:'warn',low:'bad'}[c]|
 function toast(t,ms=3500){const e=$('#toast');e.textContent=t;e.style.display='block';clearTimeout(e._t);e._t=setTimeout(()=>e.style.display='none',ms)}
 async function call(url,body){const r=await fetch(url,body===undefined?{}:{method:'POST',keepalive:JSON.stringify(body).length<60000,headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
  const j=await r.json();if(!r.ok)throw Error(j.error||r.statusText);return j}
-function send(changes){queue=queue.then(async()=>{try{Object.entries(await call('/api/decision',changes)).forEach(([id,d])=>{if(!pending[id])d?dec[id]=d:delete dec[id]});if(changes[view[cur]?.id]!==undefined)saved('Saved')}
- catch(e){if(changes[view[cur]?.id]!==undefined)saved('Not saved');toast('Not saved: '+e.message,8000)}progress()});return queue}
+function send(changes){const at={};for(const id in changes)at[id]=rev[id]=(rev[id]||0)+1;
+ queue=queue.then(async()=>{try{Object.entries(await call('/api/decision',changes)).forEach(([id,d])=>{if(rev[id]!==at[id])return;d?dec[id]=d:delete dec[id];refresh(byId[id])});failing=false;if(changes[view[cur]?.id]!==undefined)saved('Saved')}
+ catch(e){failing=true;if(changes[view[cur]?.id]!==undefined)saved('Not saved');toast('Not saved, trying again: '+e.message,8000);
+ for(const id in changes)if(rev[id]===at[id])pending[id]=changes[id];clearTimeout(timer);timer=setTimeout(flush,4000)}progress()});return queue}
 function flush(){clearTimeout(timer);timer=null;if(!Object.keys(pending).length)return queue;const p=pending;pending={};return send(p)}
 function saved(t){const e=$('#sv');if(e)e.textContent=t}
 function edit(i,change,now){const old=live(i)||{comment:dec[i.id]?.comment||''};
  const d={action:old.action||'',fields:old.fields||{},comment:old.comment||'',...change};
- dec[i.id]={...d,fingerprint:i.fingerprint};pending[i.id]=d;saved('Saving…');clearTimeout(timer);
+ dec[i.id]={...d,fingerprint:i.fingerprint,records:i.records};pending[i.id]=d;rev[i.id]=(rev[i.id]||0)+1;saved('Saving…');clearTimeout(timer);
  if(now)flush();else timer=setTimeout(flush,500);refresh(i)}
 function refresh(i){const e=$(`.item[data-id="${i.id}"] .st`);if(e)e.innerHTML=chip(i);progress()}
 function progress(){const n=items.length,c={};items.forEach(i=>{const s=status(i);c[s]=(c[s]||0)+1});
@@ -83,7 +85,7 @@ function filter(){const q=$('#q').value.trim().toLowerCase(),t=$('#ftype').value
  $('#bulk').disabled=!view.length;progress()}
 function marked(a,b){if(a==null)return '<span class="muted">not known without --src</span>';if(a==='')return '<span class="muted">(blank)</span>';
  const other=new Set(String(b??'').toLowerCase().split(/\s+/));if(!String(a).toLowerCase().split(/\s+/).some(w=>other.has(w)))return esc(a);return String(a).split(/(\s+)/).map(w=>w.trim()&&!other.has(w.toLowerCase())?`<mark>${esc(w)}</mark>`:esc(w)).join('')}
-const base=(i,d)=>({keep_first:'first',keep_second:'second'}[d.action]);
+const base=(i,d)=>({keep_first:'first',keep_second:'second',custom:i.joined?undefined:'first'}[d.action]);
 function choice(i,d,f){const own=d.fields?.[f.column];if(own)return own.choice;const pair=i.pairs[f.column];
  const from=pair&&f.first!=null&&f.second!=null&&d.fields?.[pair];if(from&&from.choice!=='custom')return from.choice;return i.fields.includes(f)?base(i,d):undefined}
 function rowsHtml(i,d,list){return list.map(f=>{const c=['keep_both','unsure'].includes(d.action)?'':choice(i,d,f),own=d.fields?.[f.column],
@@ -93,7 +95,7 @@ function rowsHtml(i,d,list){return list.map(f=>{const c=['keep_both','unsure'].i
 const effect=(i,a)=>({keep_first:i.joined?'The first record wins every conflict.':'Joins the two rows; the first record wins every conflict.',
  keep_second:i.joined?'The second record wins every conflict.':'Joins the two rows; the second record wins every conflict.',
  keep_both:i.joined?'Different records: splits them into two rows.':'Different records: they stay two rows.',
- custom:i.joined?'Only the values picked in the table change.':'Joins the two rows, with the values picked in the table.',
+ custom:i.joined?'Only the values picked in the table change.':'Joins the two rows with the values picked in the table; the first record wins the rest.',
  unsure:'Leaves the values alone and tags the row.'}[a]);
 function show(n){flush();if(map){map.remove();map=null}$$('.item.sel').forEach(e=>e.classList.remove('sel'));
  if(!view.length){$('#detail').innerHTML=`<p>${items.length?'No pairs match the filters.':'This file has no conflicts to review.'}</p>`;return}
@@ -106,6 +108,7 @@ function draw(){const i=view[cur],d=live(i)||{},stale=dec[i.id]&&!live(i),a=i.an
  ${stale?'<section><p class="warn">The values changed after this pair was decided, so the earlier decision is not used. Decide it again.</p></section>':''}
  ${a?`<section><h3>Suggestion</h3><div>${a.suggested_action?`<span class="chip none">${esc(LABEL[a.suggested_action]||a.suggested_action)}</span>`:''}${a.conflict_category?`<span class="chip none">${esc(words(a.conflict_category))}</span>`:''}${a.confidence?cfChip(a.confidence+' confidence').replace('none',{high:'good',medium:'warn',low:'bad'}[a.confidence]||'none'):''}</div><p>${esc(a.rationale)}</p></section>`:''}
  <section><h3>Conflicts</h3><div class="wrap"><table>${head}${rowsHtml(i,d,i.fields)}</table></div></section>
+ ${!i.map&&i.fields.some(f=>f.conflict_type==='geo_conflict')?'<section><p class="muted">No map: the longitude column was not recognised, so pick latitude and longitude one by one.</p></section>':''}
  <section><h3>Decision</h3><div class="decide">${Object.keys(LABEL).map((k,n)=>`<button data-a="${k}" title="${effect(i,k)}" class="${d.action===k?'on':''}">${LABEL[k]}${{keep_first:' <kbd>1</kbd>',keep_second:' <kbd>2</kbd>',keep_both:' <kbd>b</kbd>',unsure:' <kbd>u</kbd>'}[k]||''}</button>`).join('')}<button id="clear" ${dec[i.id]?'':'disabled'}>Clear</button></div>
  <p class="muted" id="fx">${d.action?effect(i,d.action):'Pick a decision, or pick single values in the table.'}</p>
  <label for="cm">Comment</label><textarea id="cm">${esc(d.comment||(stale?dec[i.id].comment:'')||'')}</textarea><div class="muted" id="sv">${d.updated?'Saved '+esc(new Date(d.updated).toLocaleString()):''}</div></section>
@@ -113,7 +116,7 @@ function draw(){const i=view[cur],d=live(i)||{},stale=dec[i.id]&&!live(i),a=i.an
  ${i.context.length?`<section><details id="ctx" ${open?'open':''}><summary>Other fields (${i.context.length})</summary><div class="wrap"><table>${head}${rowsHtml(i,d,i.context)}</table></div></details></section>`:''}`;
  if(keep)$('#map').replaceWith(keep);else if(i.map)drawMap(i);
  $$('[data-a]').forEach(b=>b.onclick=()=>decide(b.dataset.a));
- $('#clear').onclick=()=>{delete dec[i.id];pending[i.id]=null;flush();refresh(i);draw()};
+ $('#clear').onclick=()=>{delete dec[i.id];pending[i.id]=null;rev[i.id]=(rev[i.id]||0)+1;flush();refresh(i);draw()};
  $$('td button').forEach(b=>b.onclick=()=>pick(i,b.dataset.col,{choice:b.dataset.c}));
  $$('td input').forEach(e=>e.oninput=()=>pick(i,e.dataset.col,e.value.trim()?{choice:'custom',value:e.value.trim()}:null,e));
  $('#cm').oninput=e=>edit(i,{comment:e.target.value})}
@@ -121,7 +124,7 @@ function pick(i,col,value,input){const d=live(i)||{},fields={...d.fields};value?
  const action=['keep_first','keep_second'].includes(d.action)?d.action:Object.keys(fields).length?'custom':'';edit(i,{action,fields},!input);
  if(!input)return draw();input.classList.toggle('pick',!!value);input.closest('tr').querySelectorAll('button').forEach(b=>b.classList.remove('pick'));
  $$('[data-a]').forEach(b=>b.classList.toggle('on',b.dataset.a===action));$('#fx').textContent=action?effect(i,action):'';$('#clear').disabled=false}
-function decide(a){const i=view[cur];if(!i)return;edit(i,{action:a},true);if(a==='custom'){draw();$('td input')?.focus();return}
+function decide(a){const i=view[cur];if(!i)return;edit(i,a==='custom'?{action:a}:{action:a,fields:{}},true);if(a==='custom'){draw();$('td input')?.focus();return}
  const s=$('#fst').value;if(s&&s!==a){filter();show(cur)}else if(cur<view.length-1)show(cur+1);else draw()}
 let leaflet;function loadLeaflet(){return leaflet??=new Promise((ok,no)=>{const at='https://unpkg.com/leaflet@1.9.4/dist/leaflet',
  css=Object.assign(document.createElement('link'),{rel:'stylesheet',href:at+'.css',integrity:'sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=',crossOrigin:''}),
@@ -138,8 +141,8 @@ $('#bulk').onclick=async()=>{const a=$('#bulkto').value,to=i=>a==='suggested'?(L
  const over=hit.filter(i=>status(i)!=='todo').length,join=hit.filter(i=>!i.joined&&['keep_first','keep_second'].includes(to(i))).length,split=hit.filter(i=>i.joined&&to(i)==='keep_both').length;
  if(!confirm(`Decide ${hit.length} pair${hit.length>1?'s':''}?`+(over?`\n${over} already decided will be replaced.`:'')+(join?`\n${join} will be joined into one row.`:'')+(split?`\n${split} will be split into two rows.`:'')+'\nComments are kept.'))return;
  await flush();await send(Object.fromEntries(hit.map(i=>[i.id,{action:to(i),fields:{}}])));filter();show(cur)};
-$('#export').onclick=async()=>{await flush();try{const r=await call('/api/export',{});toast(`Wrote ${r.out}: ${r.rows} rows, ${r.not_reviewed} pairs not reviewed`+(r.contradictions?`, ${r.contradictions} contradictory decisions`:'')+(r.columns_not_restored.length?`. Pass --src to restore ${r.columns_not_restored.join(', ')} on split rows`:''),9000)}catch(e){toast('Export failed: '+e.message,9000)}};
-addEventListener('pagehide',flush);
+$('#export').onclick=async()=>{await flush();if(Object.keys(pending).length)return toast('Not exported: some decisions are not saved yet.',8000);try{const r=await call('/api/export',{});toast(`Wrote ${r.out}: ${r.rows} rows, ${r.not_reviewed} pairs not reviewed`+(r.contradictions?`, ${r.contradictions} contradictory decisions`:'')+(r.columns_not_restored.length?`. On split rows, ${r.columns_not_restored.join(', ')} may hold the other record's value${META.hasSources?'':'; pass --src to restore them'}`:''),9000)}catch(e){toast('Export failed: '+e.message,9000)}};
+addEventListener('pagehide',flush);addEventListener('beforeunload',e=>{flush();if(failing)e.preventDefault()});
 addEventListener('keydown',e=>{if(e.ctrlKey||e.metaKey||e.altKey)return;if(['TEXTAREA','INPUT','SELECT'].includes(document.activeElement.tagName)){if(e.key==='Escape')document.activeElement.blur();return}
  const act={1:'keep_first',2:'keep_second',b:'keep_both',u:'unsure'}[e.key];
  if(e.key==='j')show(cur+1);else if(e.key==='k')show(cur-1);else if(e.key==='/')$('#q').focus();else if(e.key==='c')$('#cm')?.focus();
@@ -147,7 +150,7 @@ addEventListener('keydown',e=>{if(e.ctrlKey||e.metaKey||e.altKey)return;if(['TEX
  else if(act)decide(act);else return;e.preventDefault()});
 (async()=>{$('#title').textContent='Review: '+META.title;document.title=META.title;if(!META.out){$('#export').disabled=true;$('#export').title='Start with --reconciled to export'}
  try{[items,dec]=await Promise.all([call('/api/items'),call('/api/decisions')])}catch(e){$('#detail').textContent='Could not load the review: '+e.message;return}
- for(const i of items){i.text=[i.id,name(i),i.annotation?.rationale,...i.fields.flatMap(f=>[f.column,f.first,f.second])].join(' ').toLowerCase()}
+ for(const i of items){byId[i.id]=i;i.pairs=Object.fromEntries(i.coordinates.flatMap(([a,b])=>[[a,b],[b,a]]));i.text=[i.id,name(i),i.annotation?.rationale,...i.fields.flatMap(f=>[f.column,f.first,f.second])].join(' ').toLowerCase()}
  const types=[...new Set(items.flatMap(i=>i.fields.map(f=>f.conflict_type)).filter(Boolean))].sort();
  $('#ftype').innerHTML='<option value="">All conflicts</option>'+types.map(t=>`<option value="${esc(t)}">${esc(words(t))}</option>`).join('');
  const notes=items.some(i=>i.annotation);$('#llm').hidden=!notes;

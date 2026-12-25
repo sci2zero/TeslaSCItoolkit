@@ -12,7 +12,7 @@ action        joined into one row                   still two rows
 ============= ===================================== =====================================
 keep_first    the first record wins every conflict  join them, the first record wins
 keep_second   the second record wins                join them, the second record wins
-custom        only the listed ``fields`` change     join them, then apply ``fields``
+custom        only the listed ``fields`` change     join them, the first record wins the rest
 keep_both     split them into two rows              leave them apart
 unsure        nothing changes, the row is tagged    nothing changes, the rows are tagged
 ============= ===================================== =====================================
@@ -27,6 +27,7 @@ from collections import Counter
 from datetime import datetime, timezone
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from itertools import combinations
 import json
 import os
 from pathlib import Path
@@ -36,8 +37,10 @@ from typing import Any, Iterable
 import webbrowser
 
 import pandas as pd
+from rapidfuzz import utils
 
-from tesci.linkage import cluster_labels
+from tesci.linkage import cluster_labels, normalise_identifier
+from tesci.markup import strip_markup_text
 from tesci.reconcile import CONFLICT_COLUMNS, _as_float, _coordinates, _is_blank_cell
 from tesci.review_page import PAGE
 from tesci.scripts.context import Reader
@@ -53,13 +56,27 @@ Record = tuple[int, int]
 
 
 def _text(value: Any) -> str:
-    return "" if _is_blank_cell(value) else str(value)
+    if _is_blank_cell(value):
+        return ""
+    # Whether a CSV shows the midnight of a plain date depends on the rest of its column.
+    return str(value).removesuffix(" 00:00:00") if isinstance(value, datetime) else str(value)
 
 
 def _key(value: Any) -> str:
     """What two cells are compared by, so that ``2015`` and ``2015.0`` are the same value."""
-    number = _as_float(value)
-    return _text(value).strip() if number is None else repr(number)
+    text = _text(value).strip()
+    number = _as_float(text)
+    return text.removesuffix(" 00:00:00") if number is None else repr(number)
+
+
+def _agree(first: str, second: str) -> bool:
+    """Whether ``merge`` could have compared two values without reporting a conflict."""
+    if not first or not second or _same(first, second):
+        return True
+    if _as_float(first) is not None and _as_float(second) is not None:
+        return True
+    plain = [utils.default_process(strip_markup_text(v)) for v in (first, second)]
+    return plain[0] == plain[1] or normalise_identifier(first) == normalise_identifier(second)
 
 
 def _same(first: Any, second: Any) -> bool:
@@ -104,17 +121,28 @@ def _matches_conflicts(sources: list[pd.DataFrame], conflicts: pd.DataFrame) -> 
     return True
 
 
-def load_sources(paths: Iterable[Path], conflicts: pd.DataFrame) -> list[pd.DataFrame]:
-    """Read the tables ``merge`` was run on and check that the conflicts came from them."""
+def load_sources(
+    paths: Iterable[Path], conflicts: pd.DataFrame, reconciled: pd.DataFrame | None = None
+) -> list[pd.DataFrame]:
+    """Read the tables ``merge`` was run on and check that its output came from them."""
+    sizes: Counter = Counter()
+    if reconciled is not None:
+        sizes.update(side for members in _Records(reconciled, None).members for side, _ in members)
+
+    def fits(tables: list[pd.DataFrame]) -> bool:
+        return all(len(tables[side]) == size for side, size in sizes.items() if side < len(tables)) and (
+            _matches_conflicts(tables, conflicts)
+        )
+
     sources = [Reader(path).load().rename(columns=str.lower) for path in paths]
-    if _matches_conflicts(sources, conflicts):
+    if fits(sources):
         return sources
     # merge counts positions after dropping identical rows when drop_duplicates is set.
     sources = [table.drop_duplicates().reset_index(drop=True) for table in sources]
-    if _matches_conflicts(sources, conflicts):
+    if fits(sources):
         return sources
     raise ValueError(
-        "The conflicts file does not match the sources. Pass the files the merge was run on, in the same order."
+        "The merge output does not match the sources. Pass the files the merge was run on, in the same order."
     )
 
 
@@ -169,6 +197,7 @@ class _Records:
         self.incomplete: set[str] = set()
         self._names: list[dict[str, str]] = []
         self._source_columns: list[dict[str, str]] = []
+        self._possible: dict[str, list[str]] = {}
         self._styles: dict[str, str] = {}
 
     def record(self, side: int, pos: int) -> Record:
@@ -202,41 +231,67 @@ class _Records:
     def _find_names(self, mapping: dict[str, str]) -> list[dict[str, str]]:
         """Work out which reconciled column each source column ended up in.
 
-        ``mapping`` holds the second source's renamed columns seen in the conflicts file. The
-        others are found from the rows only the second source had, which are plain copies.
+        ``mapping`` holds the second source's renamed columns seen in the conflicts file. For the
+        others, a row only the second source had is a plain copy, and a joined row without a
+        conflict in a column means the two records agreed on it.
         """
         if not self.sources:
             return []
         own = {c: c for c in self.sources[0].columns}
         if self.one_table or not self.rows:
             return [own, own if self.one_table else {**{c: c for c in self.sources[1].columns}, **mapping}]
-        second = self.sources[1]
-        copies = [
-            (row, self.members[n][0][1]) for n, row in enumerate(self.rows) if row["_tesci_source"] == "second"
-        ]
+        first, second = ([[_text(v) for v in t[c]] for c in t.columns] for t in self.sources)
+        first, second = (dict(zip(t.columns, values)) for t, values in zip(self.sources, (first, second)))
+        copies = [(row, m[0][1]) for row, m in zip(self.rows, self.members) if row["_tesci_source"] == "second"]
+        joined = [(row, m[0][1], m[1][1]) for row, m in zip(self.rows, self.members) if [s for s, _ in m] == [0, 1]]
         names = dict(mapping)
 
-        def copied(source_column: str, column: str) -> bool:
-            values = second[source_column]
-            return all(_same(values.iat[pos], row[column]) for row, pos in copies)
+        def copied(c: str, target: str) -> bool:
+            return all(_same(second[c][pos], row[target]) for row, pos in copies)
 
-        for c in second.columns:
+        def possible(c: str, target: str) -> bool:
+            if not copied(c, target):
+                return False
+            if target not in first:
+                return all(_same(second[c][q], row[target]) for row, _, q in joined)
+            return all(_agree(first[target][p], second[c][q]) for _, p, q in joined)
+
+        def supported(c: str, target: str) -> bool:
+            if any(second[c][pos] for _, pos in copies):
+                return True
+            both = [(first[target][p], second[c][q]) for _, p, q in joined] if target in first else []
+            both = [(a, b) for a, b in both if a and b]
+            return bool(both) and all(_same(a, b) or _as_float(a) is None for a, b in both)
+
+        by_name = {c: [n for n in (f"{c}{SECOND_SUFFIX}", c) if n in self.columns] for c in second}
+        for c in second:
             if c not in names:
-                same_name = [n for n in (f"{c}{SECOND_SUFFIX}", c) if n in self.columns and copied(c, n)]
-                if same_name:
-                    names[c] = same_name[0]
-        for c in second.columns:
-            if c in names or not any(_text(second[c].iat[pos]) for _, pos in copies):
-                continue
-            found = [n for n in self.columns if n not in names.values() and copied(c, n)]
-            if len(found) == 1:
-                names[c] = found[0]
+                found = [n for n in by_name[c] if possible(c, n)]
+                if found:
+                    names[c] = found[0]
+        for c in second:
+            if c not in names:
+                free = [n for n in self.columns if n not in names.values() and possible(c, n)]
+                found = [n for n in free if supported(c, n)]
+                if len(found) == 1:
+                    names[c] = found[0]
+        for c in second:
+            # Record ids share a name and always differ, and merge does not report them.
+            if c not in names:
+                found = [n for n in by_name[c] if n not in names.values() and copied(c, n)]
+                if found:
+                    names[c] = found[0]
+        for c in second:
+            if c not in names:
+                for n in self.columns:
+                    if n not in names.values() and possible(c, n):
+                        self._possible.setdefault(n, []).append(c)
         return [own, names]
 
     def cell(self, record: Record, column: str) -> str | None:
         """The value a source record had in a column, or None when it cannot be told."""
         if (record, column) in self.known:
-            return self.known[record, column]
+            return self.styled(column, self.known[record, column])
         n = self.row_of.get(record)
         if n is not None and len(self.members[n]) == 1:
             return self.rows[n][column] if column in self.rows[n] else None
@@ -246,8 +301,8 @@ class _Records:
         source_column = self._source_columns[side].get(column)
         table = self.sources[side]
         if source_column is None:
-            unplaced = side == 1 and any(c not in self._names[side] for c in table.columns)
-            return None if unplaced else ""
+            unplaced = self._possible.get(column, []) if side == 1 else []
+            return None if any(_text(table[c].iat[pos]) for c in unplaced) else ""
         return self.styled(column, _text(table[source_column].iat[pos]))
 
     def styled(self, column: str, value: str) -> str:
@@ -274,6 +329,20 @@ def _map_points(first: tuple, second: tuple) -> dict | None:
     if any(abs(lat) > 90 or abs(lon) > 180 for lat, lon in points):
         return None
     return {"first": points[0], "second": points[1], "km": round(haversine_km(*points[0], *points[1]), 2)}
+
+
+def _partner_of_geo_conflict(row: dict, pair: tuple[Record, Record], records: _Records, columns: list[str]) -> str | None:
+    """The longitude column of a geo conflict: the one that gives the distance it reports."""
+    lat = [_as_float(row["first_value"]), _as_float(row["second_value"])]
+    distance = _as_float(row["similarity_or_distance"])
+    if None in lat or distance is None:
+        return None
+    for column in columns:
+        lon = [_as_float(records.cell(record, column)) for record in pair]
+        if column != row["into_column"] and None not in lon and max(map(abs, lon)) <= 360:
+            if abs(haversine_km(lat[0], lon[0], lat[1], lon[1]) - distance) < 0.001:
+                return column
+    return None
 
 
 def build_review_items(
@@ -308,6 +377,15 @@ def build_review_items(
         named = [name for names in records._names for name in names.values()]
         columns = list(dict.fromkeys(named + [row["into_column"] for row in rows]))
     coordinates = _coordinate_pairs(columns)
+    for pair, found in grouped.items():
+        named = {c for c, _ in coordinates}
+        for row in found:
+            if row["conflict_type"] == "geo_conflict" and row["into_column"] not in named:
+                candidates = list(dict.fromkeys([r["into_column"] for r in found] + columns))
+                ends = records.record(0, pair[0]), records.record(1, pair[1])
+                partner = _partner_of_geo_conflict(row, ends, records, candidates)
+                if partner:
+                    coordinates.append((row["into_column"], partner))
 
     items = []
     for (first_index, second_index), found in grouped.items():
@@ -335,15 +413,17 @@ def build_review_items(
             {
                 "column": row["into_column"],
                 "from_column": row["from_column"],
-                "first": row["first_value"],
-                "second": row["second_value"],
+                "first": records.styled(row["into_column"], row["first_value"]),
+                "second": records.styled(row["into_column"], row["second_value"]),
                 "merged": merged_row.get(row["into_column"], ""),
                 "conflict_type": row["conflict_type"],
                 "similarity_or_distance": row["similarity_or_distance"],
             }
             for row in found
         ]
-        fingerprint = json.dumps([[f["column"], f["first"], f["second"]] for f in fields])
+        ids = [head["first_id"], head["second_id"]]
+        fingerprint = _digest([ids, [[f["column"], _key(f["first"]), _key(f["second"])] for f in fields]])
+        rows_now = [] if all(ids) or not records.rows else [records.rows[records.row_of[r]] for r in (first, second)]
         conflicting = {f["column"]: f for f in fields}
 
         points = None
@@ -389,8 +469,9 @@ def build_review_items(
             fields=fields,
             context=context,
             map=points,
-            pairs={c: partner for pair in coordinates for c, partner in (pair, pair[::-1])},
-            fingerprint=hashlib.sha256(fingerprint.encode()).hexdigest()[:12],
+            coordinates=[list(pair) for pair in coordinates],
+            fingerprint=fingerprint,
+            records=_digest([[_key(row[c]) for c in records.columns] for row in rows_now]) if rows_now else "",
         )
         note = (annotations or {}).get(item["id"])
         if note and note.get("fingerprint") in (None, "", item["fingerprint"]):
@@ -419,8 +500,17 @@ def validate_decision(decision: Any) -> None:
             raise ValueError(f'Column "{column}": a custom choice needs a value.')
 
 
+def _digest(content: Any) -> str:
+    return hashlib.sha256(json.dumps(content).encode()).hexdigest()[:12]
+
+
 def _is_stale(item: dict, decision: dict) -> bool:
-    return decision.get("fingerprint") not in (None, "", item["fingerprint"])
+    """Whether the pair is no longer the one that was decided.
+
+    Without record ids the conflicting values alone do not identify a pair, so ``records`` also
+    covers the rows it is in, when the reconciled table is there to tell.
+    """
+    return any(decision.get(k) and item[k] and decision[k] != item[k] for k in ("fingerprint", "records"))
 
 
 def _fold(rows: list[dict], columns: list[str], coordinates: list[tuple[str, str]]) -> dict:
@@ -431,25 +521,27 @@ def _fold(rows: list[dict], columns: list[str], coordinates: list[tuple[str, str
     return out
 
 
-def _split(members: list[Record], apart: set, together: set, conflicting: set) -> list[list[Record]]:
-    """Divide records so that no pair in ``apart`` shares a group.
+def _split(rows: list[list[Record]], apart: set, together: dict, disagreements: Counter) -> list[list[Record]]:
+    """Regroup the records of some reconciled rows so that no pair in ``apart`` shares a group.
 
-    A record that may stay with several groups joins the one a reviewer paired it with, or else
-    the one it disagrees with least.
+    The pairs a reviewer joined come first. The rest of each row then stays together as far as
+    possible, starting with the records that disagree on the fewest fields.
     """
-    groups: list[list[Record]] = []
-    for record in members:
-
-        def links(group: list[Record], pairs: set) -> int:
-            return sum(frozenset((record, other)) in pairs for other in group)
-
-        allowed = [n for n, group in enumerate(groups) if not links(group, apart)]
-        if allowed:
-            best = min(allowed, key=lambda n: (-links(groups[n], together), links(groups[n], conflicting), n))
-            groups[best].append(record)
-        else:
-            groups.append([record])
-    return groups
+    links = list(together) + sorted(
+        (frozenset(pair) for members in rows for pair in combinations(members, 2)), key=lambda p: disagreements[p]
+    )
+    group = {record: [record] for members in rows for record in members}
+    for link in links:
+        if not link <= group.keys():
+            continue
+        one, other = (group[record] for record in link)
+        if one is other or any(frozenset((a, b)) in apart for a in one for b in other):
+            continue
+        one.extend(other)
+        group.update(dict.fromkeys(other, one))
+    order = {record: n for n, record in enumerate(group)}
+    unique = {id(members): members for members in group.values()}
+    return [sorted(members, key=order.get) for members in unique.values()]
 
 
 class _Votes:
@@ -492,7 +584,7 @@ def _collect_votes(
     if unknown:
         raise ValueError(f"Decision {item['id']} names columns the reconciled table does not have: {', '.join(unknown)}.")
 
-    default = {"keep_first": "first", "keep_second": "second"}.get(decision["action"])
+    default = {"keep_first": "first", "keep_second": "second"}.get(decision["action"], None if item["joined"] else "first")
     choices = {c: {"choice": default} for c in fields} if default else {}
     choices.update(overrides)
 
@@ -551,7 +643,7 @@ def apply_review_decisions(
             records.known[second, f["column"]] = f["second"]
         mapping.update({f["from_column"]: f["column"] for f in item["fields"] if f["from_column"]})
     records.name_source_columns(mapping)
-    coordinates = _coordinate_pairs(records.columns)
+    coordinates = [tuple(pair) for pair in items[0]["coordinates"]] if items else []
 
     decided: list[tuple[dict, dict]] = []
     stale = 0
@@ -569,13 +661,13 @@ def apply_review_decisions(
         return frozenset(records.pair(item))
 
     joining = [(i, d) for i, d in decided if d.get("action") in ("keep_first", "keep_second", "custom")]
-    together = {pair_key(i) for i, _ in joining}
+    together = dict.fromkeys(pair_key(i) for i, _ in joining)
     apart = {pair_key(i) for i, d in decided if d.get("action") == "keep_both"}
-    conflicting = {pair_key(i) for i in items}
+    disagreements = Counter({pair_key(i): sum(bool(f["conflict_type"]) for f in i["fields"]) for i in items})
     losses = Counter(
         records.row_of[records.pair(i)[0 if d["action"] == "keep_second" else 1]]
         for i, d in joining
-        if d["action"] != "custom" and not i["joined"]
+        if not i["joined"]
     )
 
     labels = cluster_labels(
@@ -590,7 +682,8 @@ def apply_review_decisions(
     for origins in components.values():
         origins = sorted(origins, key=lambda n: (losses[n], n))
         members = [record for n in origins for record in records.members[n]]
-        for group in _split(members, apart, together, conflicting) if apart else [members]:
+        rows_here = [records.members[n] for n in origins]
+        for group in _split(rows_here, apart, together, disagreements) if apart else [members]:
             group_of.update(dict.fromkeys(group, len(groups)))
             groups.append((origins, group))
 
@@ -644,7 +737,8 @@ def apply_review_decisions(
             votes[n].settle(row)
             contradictions += len(votes[n].contradictions)
         if not whole:
-            row.update(_describe_group(records, group, inside.get(n, []), together))
+            kept = [records.rows[o] for o in origins if len(held & set(records.members[o])) > 1]
+            row.update(_describe_group(records, group, inside.get(n, []), together, kept))
         actions = dict.fromkeys(a for a, _ in tags.get(n, []) if a)
         comments = dict.fromkeys(c for _, c in tags.get(n, []) if c)
         row["_tesci_review_status"] = ";".join(actions)
@@ -667,7 +761,9 @@ def apply_review_decisions(
     return pd.DataFrame(rows, columns=columns), summary
 
 
-def _describe_group(records: _Records, group: list[Record], items: list[dict], together: set) -> dict:
+def _describe_group(
+    records: _Records, group: list[Record], items: list[dict], together: Iterable, kept_rows: list[dict]
+) -> dict:
     """The ``_tesci_`` columns of a row the review created."""
     if records.one_table:
         first, second = group[:1], group[1:]
@@ -680,6 +776,7 @@ def _describe_group(records: _Records, group: list[Record], items: list[dict], t
     else:
         source = "both" if first and second else "first" if first else "second"
     scores = [_as_float(i["match_score"]) for i in items if frozenset(records.pair(i)) in together]
+    scores += [_as_float(row["_tesci_match_score"]) for row in kept_rows]
     scores = [s for s in scores if s is not None]
 
     def joined(values: Iterable[Any]) -> str:
@@ -716,7 +813,7 @@ class ReviewSession:
         self.decisions_path = decisions_path
         self.out_path = out_path
         self.reconciled = read_table(reconciled_path) if reconciled_path else None
-        self.sources = load_sources(source_paths, conflicts) if source_paths else None
+        self.sources = load_sources(source_paths, conflicts, self.reconciled) if source_paths else None
         annotations = load_annotations(annotations_path) if annotations_path else None
         self.items = build_review_items(conflicts, self.reconciled, self.sources, annotations)
         self._by_id = {item["id"]: item for item in self.items}
@@ -752,7 +849,7 @@ class ReviewSession:
                 validate_decision(change)
                 entry = {**decisions.get(pair, {})}
                 entry.update({k: change[k] for k in ("action", "fields", "comment") if k in change})
-                entry["fingerprint"] = self._by_id[pair]["fingerprint"]
+                entry.update({k: self._by_id[pair][k] for k in ("fingerprint", "records")})
                 entry["updated"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
                 decisions[pair] = saved[pair] = entry
             self.decisions_path.parent.mkdir(parents=True, exist_ok=True)
@@ -766,7 +863,9 @@ class ReviewSession:
             raise ValueError("Pass --reconciled to export a reviewed table.")
         reviewed, summary = apply_review_decisions(self.reconciled, self.items, self.load_decisions(), self.sources)
         self.out_path.parent.mkdir(parents=True, exist_ok=True)
-        reviewed.to_csv(self.out_path, index=False, encoding="utf-8", lineterminator="\n")
+        # Fixed so that every platform writes the same bytes. With "\n", Python before 3.13 leaves a
+        # bare carriage return inside a cell unquoted, which splits the row.
+        reviewed.to_csv(self.out_path, index=False, encoding="utf-8", lineterminator="\r\n")
         return {"out": str(self.out_path), **summary}
 
 
@@ -782,6 +881,7 @@ def make_server(session: ReviewSession, port: int = DEFAULT_PORT) -> ThreadingHT
         "title": session.title,
         "first": session.names[0] if session.names else "First record",
         "second": session.names[-1] if session.names else "Second record",
+        "hasSources": session.sources is not None,
         "out": session.out_path.name if session.reconciled is not None and session.out_path else "",
     }
     page = PAGE.replace("__META__", json.dumps(meta).replace("<", "\\u003c"))

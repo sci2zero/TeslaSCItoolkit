@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import threading
 import urllib.error
@@ -218,6 +219,120 @@ def test_contradictory_cluster_decisions_are_counted(tmp_path):
     assert (table["cra"].iat[0], table["site"].iat[0], summary["contradictions"]) == ("200", "b", 0)
 
 
+def _merge(first, second, columns, pairs, sources=None, **kwargs):
+    """Merge two tables and read everything back from CSV text, as the command does."""
+    reconciled, conflicts, _ = reconcile_and_audit(first, second, columns, pairs, column_distance, **kwargs)
+    reconciled, conflicts = (
+        pd.read_csv(io.StringIO(t.to_csv(index=False)), dtype=str, keep_default_na=False) for t in (reconciled, conflicts)
+    )
+    sources = sources or [first, second]
+    return reconciled, build_review_items(conflicts, reconciled, sources), sources
+
+
+TITLE = {"into_": "title", "from_": "name", "similarity": {"above": 90, "cutoff": 80}}
+
+
+def test_moving_a_record_to_its_right_match(tmp_path):
+    first = pd.DataFrame({"title": ["Paper", "Paper"], "year": [2001, 2002]})
+    second = pd.DataFrame({"name": ["Paper"], "year": [2003]})
+    reconciled, items, sources = _merge(first, second, [TITLE], [_pair(1, 0), _pair(0, 0, "potential")])
+    decisions = {"1-0": {"action": "keep_both"}, "0-0": {"action": "keep_first"}}
+    table, summary = apply_review_decisions(reconciled, items, decisions, sources)
+
+    rows = table[["year", "_tesci_first_index", "_tesci_second_index"]].values.tolist()
+    assert sorted(rows) == [["2001", "0", "0"], ["2002", "1", ""]]
+    assert summary["contradictions"] == 0
+
+
+def test_a_split_cluster_keeps_the_closest_records_and_their_score():
+    table = pd.DataFrame({"title": ["T"] * 3, "a": [1, 9, 2], "b": [1, 2, 2], "c": [1, 2, 2]})
+    columns = [{**TITLE, "from_": "title"}]
+    reconciled, items, sources = _merge(table, table, columns, [_pair(0, 1), _pair(0, 2)], [table], self_dedup=True)
+    result, _ = apply_review_decisions(reconciled, items, {"0-1": {"action": "keep_both"}}, sources)
+    assert result["_tesci_first_index"].tolist() == ["0", "1"]
+    assert result["_tesci_second_index"].tolist() == ["", "2"]
+    assert result["_tesci_match_score"].tolist() == ["", "95.0"]
+
+
+def test_split_rows_take_nothing_from_the_other_record():
+    first = pd.DataFrame({"id": ["A0", "A1"], "title": ["One", "Two"], "year": [2015, 2016], "country": ["IT", "IT"]})
+    second = pd.DataFrame({"name": ["One", "Two"], "year": [2017, 2016], "lat": [1.5, 2.5]})
+    reconciled, items, sources = _merge(first, second, [TITLE], [_pair(0, 0), _pair(1, 1)])
+    table, summary = apply_review_decisions(reconciled, items, {"0-0": {"action": "keep_both"}}, sources)
+
+    split = _row(table, "_tesci_source", "second_unmerged")
+    assert split[["id", "title", "year", "country", "lat"]].tolist() == ["", "One", "2017", "", "1.5"]
+    assert summary["columns_not_restored"] == []
+
+
+def test_whole_numbers_are_written_like_the_rest_of_their_column():
+    first = pd.DataFrame({"title": ["One", "Two"], "year": [2015, 2016], "size": [1.5, 2.5]})
+    second = pd.DataFrame({"name": ["One", "Two"], "year": [2017, 2016], "size": [1.7, 2.5]})
+    reconciled, items, sources = _merge(first, second, [TITLE], [_pair(0, 0), _pair(1, 1)])
+    table, _ = apply_review_decisions(reconciled, items, {"0-0": {"action": "keep_both"}}, sources)
+    assert sorted(table["year"]) == ["2015", "2016", "2017"]
+
+
+def test_a_custom_join_takes_the_rest_from_the_first_record_of_the_pair():
+    first = pd.DataFrame({"title": ["Paper", "Paper"], "year": [2001, 2002], "site": ["a", "b"]})
+    second = pd.DataFrame({"name": ["Paper"], "year": [2001], "site": ["a"]})
+    reconciled, items, sources = _merge(first, second, [TITLE], [_pair(0, 0), _pair(1, 0, "potential")])
+    decision = {"action": "custom", "fields": {"year": {"choice": "custom", "value": "1999"}}}
+    table, _ = apply_review_decisions(reconciled, items, {"1-0": decision}, sources)
+    assert table[["year", "site"]].values.tolist() == [["1999", "b"]]
+
+
+def test_a_longitude_is_found_by_distance_when_its_name_does_not_tell():
+    first = pd.DataFrame({"title": ["Site"], "coord_y": [10.0], "coord_x": [20.0], "size": [3]})
+    second = pd.DataFrame({"name": ["Site"], "coord_y": [50.0], "coord_x": [60.0], "size": [4]})
+    geo = {"into_": "coord_y", "from_": "coord_y", "similarity": {"scorer": "geo", "within": 5, "longitude": {"into_": "coord_x", "from_": "coord_x"}}}
+    reconciled, items, sources = _merge(first, second, [TITLE, geo], [_pair(0, 0)])
+    assert items[0]["coordinates"] == [["coord_y", "coord_x"]] and items[0]["map"]["second"] == [50.0, 60.0]
+    decision = {"action": "custom", "fields": {"coord_y": {"choice": "second"}}}
+    table, _ = apply_review_decisions(reconciled, items, {"0-0": decision}, sources)
+    assert table[["coord_y", "coord_x", "size"]].values.tolist() == [["50.0", "60.0", "3"]]
+
+
+@pytest.mark.parametrize("with_ids", [True, False])
+def test_a_decision_does_not_carry_over_to_another_pair_with_the_same_conflict(with_ids):
+    def items_for(title, record):
+        first = pd.DataFrame({"title": [title], "year": [2015]})
+        second = pd.DataFrame({"name": [title], "year": [2016]})
+        pair = {**_pair(0, 0), "first_id": record if with_ids else None, "second_id": record if with_ids else None}
+        return _merge(first, second, [TITLE], [pair])
+
+    _, (decided,), _ = items_for("Paper one", "W1")
+    reconciled, items, sources = items_for("Totally other", "W2")
+    decision = {"action": "keep_second", "fingerprint": decided["fingerprint"], "records": decided["records"]}
+    table, summary = apply_review_decisions(reconciled, items, {"0-0": decision}, sources)
+    assert (table["year"].tolist(), summary["stale_decisions"]) == (["2015"], 1)
+
+
+def test_sources_are_read_the_way_merge_numbered_them(tmp_path):
+    first = pd.DataFrame({"title": ["One"], "year": [2015], "ok": [True], "day": pd.to_datetime(["2015-01-01"])})
+    second = pd.DataFrame(
+        {"name": ["One", "dup", "dup", "last"], "year": [2016, 1, 1, 2], "ok": [False, True, True, True], "day": pd.to_datetime(["2015-02-01"] * 4)}
+    )
+    distinct = second.drop_duplicates().reset_index(drop=True)
+    reconciled, conflicts, _ = reconcile_and_audit(first, distinct, [TITLE], [_pair(0, 0)], column_distance)
+    for name, table in {"r": reconciled, "c": conflicts}.items():
+        table.to_csv(tmp_path / f"{name}.csv", index=False)
+    for name, table in {"first": first, "second": second}.items():
+        table.to_excel(tmp_path / f"{name}.xlsx", index=False, engine="openpyxl")
+    sources = load_sources(
+        [tmp_path / "first.xlsx", tmp_path / "second.xlsx"], read_table(tmp_path / "c.csv"), read_table(tmp_path / "r.csv")
+    )
+    assert sources[1]["name"].tolist() == ["One", "dup", "last"]
+
+
+def test_a_carriage_return_inside_a_cell_survives_the_export(merged):
+    table = read_table(merged["reconciled"])
+    table.loc[0, "note"] = "line1\rline2"
+    table.to_csv(merged["reconciled"], index=False, lineterminator="\r\n")
+    ReviewSession(merged["conflicts"], merged["decisions"], (), merged["reconciled"], None, merged["out"]).export()
+    assert b'"line1\rline2"' in merged["out"].read_bytes()
+
+
 def test_decisions_on_changed_values_are_not_applied(merged):
     before = read_table(merged["reconciled"])
     table, summary = _apply(merged, {"1-1": {"action": "keep_second", "fingerprint": "old"}, "9-9": {"action": "unsure"}})
@@ -337,7 +452,7 @@ def test_apply_only_writes_the_same_bytes_every_time(merged):
         result = _review(merged, *args)
         assert result.exit_code == 0, result.output
         written.append(merged["out"].read_bytes())
-    assert written[0] == written[1] and b"\r\n" not in written[0]
+    assert written[0] == written[1] and b"\r\n" in written[0]
     assert json.loads(result.output)["not_reviewed"] == 0
 
 
