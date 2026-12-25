@@ -224,3 +224,31 @@ def test_radiocarbon_geo_and_age_conflicts_are_exported_as_paradata(tesci_projec
     assert geo_c.iloc[0]["similarity_or_distance"] == pytest.approx(457.0, abs=1.5)
     assert len(age_c) == 1
     assert age_c.iloc[0]["similarity_or_distance"] == pytest.approx(900.0)
+
+
+@pytest.mark.integration
+def test_potential_pairs_keep_both_rows_in_the_bucket_files(tesci_project, captured_outputs):
+    config = _consolidation_config()
+    config["join"]["similarity_config"]["merge"] = {
+        "id_columns": {"first": "id", "second": "id"},
+        "decision": {"one_to_one": True},
+        "columns": [
+            merge_column("Title", "Title", above=90, cutoff=75, is_reference=True),
+            {"from_": "Year", "into_": "Year", "similarity": {"scorer": "numeric", "within": 0, "at_most": 1}},
+        ],
+    }
+    tesci_project.write_config(config)
+    one = tesci_project.add_csv("a.csv", [
+        {"id": "A0", "Title": "graph neural networks for citations", "Year": 2000},
+        {"id": "A1", "Title": "quantum optics in gases", "Year": 1990},
+    ])
+    two = tesci_project.add_csv("b.csv", [
+        {"id": "B0", "Title": "graph neural networks for citations", "Year": 2001},
+        {"id": "B1", "Title": "wind turbine fatigue", "Year": 1970},
+    ])
+
+    result = tesci_project.run("similarity", "merge", "-s", str(one), "-s", str(two))
+
+    assert result.exit_code == 0, result.output
+    assert sorted(captured_outputs["config-potential-matches.xls"]["id"]) == ["A0", "B0"]
+    assert set(captured_outputs["config-final.xls"]["id"]) == {"A0", "A1", "B0", "B1"}

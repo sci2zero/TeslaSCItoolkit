@@ -673,6 +673,7 @@ def _merge_two_sources(first_src: Path, second_src: Path, config: Config, stage:
 
         covered_first: set[int] = set()
         covered_second: set[int] = set()
+        potential_first: set[int] = set()
         for idx, (p1, p2, ref_sc) in enumerate(candidates):
             prob = float(probs[idx])
             ent_val = float(ents[idx])
@@ -693,10 +694,15 @@ def _merge_two_sources(first_src: Path, second_src: Path, config: Config, stage:
                 state = MergeState.POTENTIAL
                 covered_first.add(p1)
                 covered_second.add(p2)
+                potential_first.add(p1)
                 potential_matches.append((s1_row, (None, ref_sc, p1)))
             else:
                 state = MergeState.NO_MATCH
             _record_pair(p1, p2, state, ref_sc, match_prob=prob, entropy=ent_val)
+
+        merged_first = {p1 for (p1, _, _), merged in zip(candidates, merged_mask) if merged}
+        for p1 in sorted(potential_first - merged_first):
+            potential_matches.append((df1.iloc[p1], None))
 
         for p2 in range(len(df2)):
             if p2 not in covered_second:
