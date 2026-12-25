@@ -1,0 +1,348 @@
+"""Tests for the conflict review: grouping, decisions, replay and the local server."""
+
+from __future__ import annotations
+
+import json
+import threading
+import urllib.error
+import urllib.request
+
+import pandas as pd
+import pytest
+from click.testing import CliRunner
+
+from tesci.review import (
+    ReviewSession,
+    apply_review_decisions,
+    build_review_items,
+    load_annotations,
+    load_sources,
+    make_server,
+    read_table,
+)
+from tesci.reconcile import reconcile_and_audit
+from tesci.scripts.similarity import similarity_cli
+from tesci.similarity import column_distance
+
+GEO = {
+    "into_": "latitude",
+    "from_": "lat",
+    "similarity": {"scorer": "geo", "within": 5, "longitude": {"into_": "longitude", "from_": "long"}},
+}
+COLUMNS = [
+    {"into_": "labid", "from_": "code", "is_reference": True, "similarity": {"above": 90, "cutoff": 80}},
+    {"into_": "cra", "from_": "age", "similarity": {"scorer": "numeric", "within": 0}},
+    GEO,
+]
+FIRST = pd.DataFrame(
+    [
+        {"id": "A1", "labid": "X-1", "cra": 4840, "latitude": 37.2, "longitude": 13.7, "sitename": "Piano Vento", "note": None},
+        {"id": "A2", "labid": "X-2", "cra": 3075, "latitude": 41.0, "longitude": 12.5, "sitename": "Site B", "note": "kept"},
+        {"id": "A3", "labid": "X-3", "cra": 2000, "latitude": 45.0, "longitude": 9.0, "sitename": "Site C", "note": None},
+        {"id": "A4", "labid": "X-4", "cra": 1000, "latitude": 44.0, "longitude": 8.0, "sitename": "Only first", "note": None},
+    ]
+)
+SECOND = pd.DataFrame(
+    [
+        {"code": "X-1", "age": 4840, "lat": 42.8, "long": 11.1, "sitename": "Pian di Cerreto", "note": "from second", "extra": "e1"},
+        {"code": "X-2", "age": 3975, "lat": 41.0, "long": 12.5, "sitename": "Site B", "note": None, "extra": "e2"},
+        {"code": "X-3", "age": 2100, "lat": 45.0, "long": 9.0, "sitename": "Site C", "note": None, "extra": None},
+        {"code": "Y-9", "age": 7777, "lat": 46.0, "long": 7.0, "sitename": "Only second", "note": None, "extra": "e4"},
+    ]
+)
+
+
+def _pair(first, second, bucket="exact"):
+    return {
+        "bucket": bucket,
+        "merged": bucket != "potential",
+        "reference_score": 95.0,
+        "first_index": first,
+        "second_index": second,
+        "first_id": f"A{first + 1}",
+        "second_id": f"S{second + 1}",
+    }
+
+
+@pytest.fixture
+def merged(tmp_path):
+    """A merge with two joined pairs and one potential pair, written to disk as merge does."""
+    pairs = [_pair(0, 0), _pair(1, 1), _pair(2, 2, "potential")]
+    reconciled, conflicts, _ = reconcile_and_audit(FIRST, SECOND, COLUMNS, pairs, column_distance)
+    paths = {name: tmp_path / f"{name}.csv" for name in ("first", "second", "reconciled", "conflicts")}
+    for name, table in {"first": FIRST, "second": SECOND, "reconciled": reconciled, "conflicts": conflicts}.items():
+        table.to_csv(paths[name], index=False)
+    paths["decisions"] = tmp_path / "decisions.json"
+    paths["out"] = tmp_path / "reviewed.csv"
+    return paths
+
+
+def _load(paths, with_sources=True):
+    conflicts, reconciled = read_table(paths["conflicts"]), read_table(paths["reconciled"])
+    sources = load_sources([paths["first"], paths["second"]], conflicts) if with_sources else None
+    return reconciled, build_review_items(conflicts, reconciled, sources), sources
+
+
+def _apply(paths, decisions, with_sources=True):
+    reconciled, items, sources = _load(paths, with_sources)
+    return apply_review_decisions(reconciled, items, decisions, sources)
+
+
+def _row(table, column, value):
+    found = table[table[column] == value]
+    assert len(found) == 1
+    return found.iloc[0]
+
+
+def test_conflicts_are_grouped_into_one_card_per_pair_with_a_map(merged):
+    _, items, _ = _load(merged)
+
+    assert [i["id"] for i in items] == ["0-0", "1-1", "2-2"]
+    card = items[0]
+    assert {f["column"] for f in card["fields"]} == {"latitude", "longitude", "sitename"}
+    assert card["map"]["first"] == [37.2, 13.7]
+    assert card["map"]["second"] == [42.8, 11.1]
+    assert 600 < card["map"]["km"] < 700
+    context = {c["column"]: (c["first"], c["second"]) for c in card["context"]}
+    assert context["note"] == ("", "from second")
+    assert context["extra"] == ("", "e1")
+    assert card["joined"] and not items[2]["joined"]
+    assert items[1]["map"] is None
+
+
+def test_every_action_changes_the_table_as_described(merged):
+    before = read_table(merged["reconciled"])
+    decisions = {
+        "0-0": {
+            "action": "custom",
+            "fields": {
+                "latitude": {"choice": "custom", "value": "43.05"},
+                "longitude": {"choice": "custom", "value": "10.9"},
+                "sitename": {"choice": "second"},
+            },
+            "comment": "both positions are wrong",
+        },
+        "1-1": {"action": "keep_second"},
+        "2-2": {"action": "unsure", "comment": "ask the lab"},
+    }
+    table, summary = _apply(merged, decisions)
+
+    fixed = _row(table, "id", "A1")
+    assert (fixed["latitude"], fixed["longitude"], fixed["sitename"]) == ("43.05", "10.9", "Pian di Cerreto")
+    assert (fixed["_tesci_review_status"], fixed["_tesci_review_comment"]) == ("custom", "both positions are wrong")
+    assert _row(table, "id", "A2")["cra"] == "3975"
+    unsure = table[table["_tesci_review_status"] == "unsure"]
+    assert len(unsure) == 2 and set(unsure["_tesci_review_comment"]) == {"ask the lab"}
+    assert summary["not_reviewed"] == 0 and summary["decisions"] == {"custom": 1, "keep_second": 1, "unsure": 1}
+
+    untouched = table[table["_tesci_review_status"] == ""]
+    pd.testing.assert_frame_equal(untouched[before.columns], before.loc[untouched.index])
+
+
+def test_keep_both_splits_a_joined_row_into_the_original_records(merged):
+    table, summary = _apply(merged, {"0-0": {"action": "keep_both"}})
+
+    first = _row(table, "_tesci_source", "first_unmerged")
+    second = _row(table, "_tesci_source", "second_unmerged")
+    data = [c for c in table.columns if not c.startswith("_tesci_")]
+    assert first[data].tolist() == ["A1", "X-1", "4840", "37.2", "13.7", "Piano Vento", "", ""]
+    assert second[data].tolist() == ["", "X-1", "4840", "42.8", "11.1", "Pian di Cerreto", "from second", "e1"]
+    assert (first["_tesci_first_id"], first["_tesci_second_id"]) == ("A1", "")
+    assert (second["_tesci_first_id"], second["_tesci_second_id"]) == ("", "S1")
+    assert summary["rows_split"] == 1 and summary["columns_not_restored"] == []
+
+
+def test_splitting_without_sources_reports_what_it_could_not_restore(merged):
+    table, summary = _apply(merged, {"0-0": {"action": "keep_both"}}, with_sources=False)
+
+    assert _row(table, "_tesci_source", "first_unmerged")["sitename"] == "Piano Vento"
+    assert _row(table, "_tesci_source", "second_unmerged")["sitename"] == "Pian di Cerreto"
+    assert "note" in summary["columns_not_restored"]
+
+
+def test_keeping_one_side_of_a_separate_pair_joins_its_rows(merged):
+    before = read_table(merged["reconciled"])
+    table, summary = _apply(merged, {"2-2": {"action": "keep_second"}})
+
+    assert len(table) == len(before) - 1 and summary["rows_joined"] == 1
+    joined = _row(table, "id", "A3")
+    assert (joined["cra"], joined["_tesci_source"], joined["_tesci_second_id"]) == ("2100", "both", "S3")
+
+    apart, _ = _apply(merged, {"2-2": {"action": "keep_both"}})
+    pd.testing.assert_frame_equal(apart[before.columns], before)
+
+
+def test_a_coordinate_choice_takes_both_halves(merged):
+    decision = {"action": "keep_first", "fields": {"latitude": {"choice": "second"}}}
+    row = _row(_apply(merged, {"0-0": decision})[0], "id", "A1")
+    assert (row["latitude"], row["longitude"], row["sitename"]) == ("42.8", "11.1", "Piano Vento")
+
+
+def _cluster(tmp_path):
+    table = pd.DataFrame(
+        {"id": ["r0", "r1", "r2", "r3"], "labid": ["Z-1"] * 3 + ["Q"], "cra": [100, 200, 200, 5], "site": ["a", "b", "b", None]}
+    )
+    columns = [
+        {"into_": "labid", "from_": "labid", "similarity": {"above": 90, "cutoff": 80}},
+        {"into_": "cra", "from_": "cra", "similarity": {"scorer": "numeric", "within": 0}},
+    ]
+    pairs = [_pair(0, 1), _pair(1, 2)]
+    reconciled, conflicts, _ = reconcile_and_audit(
+        table, table, columns, pairs, column_distance, first_id_col="id", self_dedup=True
+    )
+    reconciled.to_csv(tmp_path / "r.csv", index=False)
+    conflicts.to_csv(tmp_path / "c.csv", index=False)
+    reconciled, conflicts = read_table(tmp_path / "r.csv"), read_table(tmp_path / "c.csv")
+    return reconciled, build_review_items(conflicts, reconciled, [table]), [table]
+
+
+def test_splitting_a_cluster_keeps_agreeing_records_together(tmp_path):
+    reconciled, items, sources = _cluster(tmp_path)
+    assert [i["id"] for i in items] == ["0-1", "0-2"]
+    table, _ = apply_review_decisions(reconciled, items, {"0-1": {"action": "keep_both"}}, sources)
+
+    assert table["id"].tolist() == ["r0", "r1", "r3"]
+    assert table["cra"].tolist() == ["100", "200", "5"]
+    assert table["_tesci_source"].tolist() == ["first_unmerged", "cluster", "first"]
+    assert table["_tesci_second_index"].tolist() == ["", "2", ""]
+
+
+def test_contradictory_cluster_decisions_are_counted(tmp_path):
+    reconciled, items, sources = _cluster(tmp_path)
+    decide = {"0-1": {"action": "keep_first"}, "0-2": {"action": "keep_second"}}
+    _, summary = apply_review_decisions(reconciled, items, decide, sources)
+    assert summary["contradictions"] > 0
+
+    agree = {"0-1": {"action": "keep_second"}, "0-2": {"action": "keep_second"}}
+    table, summary = apply_review_decisions(reconciled, items, agree, sources)
+    assert (table["cra"].iat[0], table["site"].iat[0], summary["contradictions"]) == ("200", "b", 0)
+
+
+def test_decisions_on_changed_values_are_not_applied(merged):
+    before = read_table(merged["reconciled"])
+    table, summary = _apply(merged, {"1-1": {"action": "keep_second", "fingerprint": "old"}, "9-9": {"action": "unsure"}})
+    pd.testing.assert_frame_equal(table[before.columns], before)
+    assert (summary["stale_decisions"], summary["unknown_decisions"]) == (1, 1)
+
+
+def test_sources_in_the_wrong_order_are_refused(merged):
+    with pytest.raises(ValueError, match="does not match the sources"):
+        load_sources([merged["second"], merged["first"]], read_table(merged["conflicts"]))
+
+
+def test_annotations_attach_to_their_pair(merged, tmp_path):
+    path = tmp_path / "notes.csv"
+    pd.DataFrame(
+        [{"first_index": 0, "second_index": 0, "suggested_action": "keep_second", "confidence": 0.9, "rationale": "p3k14c is right"}]
+    ).to_csv(path, index=False)
+    items = build_review_items(read_table(merged["conflicts"]), annotations=load_annotations(path))
+    assert items[0]["annotation"]["suggested_action"] == "keep_second"
+    assert items[0]["annotation"]["confidence"] == "high"
+    assert items[1]["annotation"] is None
+
+
+def _session(paths):
+    return ReviewSession(
+        paths["conflicts"], paths["decisions"], [paths["first"], paths["second"]], paths["reconciled"], None, paths["out"]
+    )
+
+
+@pytest.fixture
+def server(merged):
+    server = make_server(_session(merged), port=0)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    yield f"http://127.0.0.1:{server.server_port}"
+    server.shutdown()
+    server.server_close()
+    thread.join()
+
+
+def _request(url, body=None, **headers):
+    data = None if body is None else json.dumps(body).encode()
+    if data is not None:
+        headers = {"Content-Type": "application/json", **headers}
+    with urllib.request.urlopen(urllib.request.Request(url, data=data, headers=headers)) as response:
+        return json.loads(response.read())
+
+
+def test_server_saves_every_action_and_a_restart_finds_them(server, merged):
+    assert len(_request(f"{server}/api/items")) == 3
+    fields = {"cra": {"choice": "custom", "value": "3100"}}
+    saved = {}
+    for pair, decision in [
+        ("0-0", {"action": "keep_first"}),
+        ("0-0", {"action": "keep_both", "comment": "ß"}),
+        ("1-1", {"action": "keep_second"}),
+        ("1-1", {"action": "custom", "fields": fields}),
+        ("2-2", {"action": "unsure", "comment": "later"}),
+    ]:
+        saved.update(_request(f"{server}/api/decision", {pair: decision}))
+
+    reloaded = _session(merged).load_decisions()
+    assert reloaded == saved == _request(f"{server}/api/decisions")
+    assert reloaded["0-0"]["comment"] == "ß" and reloaded["1-1"]["fields"] == fields
+    assert not list(merged["decisions"].parent.glob("*.tmp"))
+
+    assert _request(f"{server}/api/export", {})["rows"] == len(read_table(merged["out"]))
+    assert _request(f"{server}/api/decision", {"0-0": None}) == {"0-0": None}
+    assert "0-0" not in _session(merged).load_decisions()
+
+
+def test_parallel_saves_all_reach_the_file(merged):
+    session = _session(merged)
+    threads = [
+        threading.Thread(target=session.save_decisions, args=({pair: {"comment": f"{pair} {n}"}},))
+        for n in range(10)
+        for pair in ("0-0", "1-1", "2-2")
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert set(session.load_decisions()) == {"0-0", "1-1", "2-2"}
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [{"Host": "evil.example"}, {"Origin": "http://evil.example"}, {"Content-Type": "text/plain"}],
+)
+def test_server_refuses_requests_from_other_sites(server, merged, headers):
+    with pytest.raises(urllib.error.HTTPError) as refused:
+        _request(f"{server}/api/decision", {"0-0": {"action": "keep_first"}}, **headers)
+    assert refused.value.code == 403
+    assert not merged["decisions"].exists()
+
+
+def test_server_rejects_an_unknown_action(server):
+    with pytest.raises(urllib.error.HTTPError) as refused:
+        _request(f"{server}/api/decision", {"0-0": {"action": "delete"}})
+    assert refused.value.code == 400
+
+
+def _review(paths, *extra):
+    return CliRunner().invoke(
+        similarity_cli,
+        ["review", "--conflicts", str(paths["conflicts"]), "--decisions", str(paths["decisions"]), *extra],
+    )
+
+
+def test_apply_only_writes_the_same_bytes_every_time(merged):
+    decisions = {"0-0": {"action": "keep_both"}, "1-1": {"action": "keep_second"}, "2-2": {"action": "keep_first"}}
+    merged["decisions"].write_text(json.dumps(decisions), encoding="utf-8")
+    args = ["--reconciled", str(merged["reconciled"]), "--out", str(merged["out"]), "--apply-only"]
+
+    written = []
+    for _ in range(2):
+        result = _review(merged, *args)
+        assert result.exit_code == 0, result.output
+        written.append(merged["out"].read_bytes())
+    assert written[0] == written[1] and b"\r\n" not in written[0]
+    assert json.loads(result.output)["not_reviewed"] == 0
+
+
+def test_apply_only_needs_a_reconciled_table_and_never_overwrites_it(merged):
+    merged["decisions"].write_text("{}", encoding="utf-8")
+    assert "--reconciled is needed" in _review(merged, "--apply-only").output
+    same = str(merged["reconciled"])
+    assert "would overwrite" in _review(merged, "--reconciled", same, "--out", same, "--apply-only").output

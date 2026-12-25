@@ -1,0 +1,858 @@
+"""Review the disagreements in ``*-conflicts.csv`` in a browser and apply the decisions.
+
+``merge`` writes one conflict row per field. Here they are grouped into one card per pair of
+records, a person decides each pair, and the decisions are replayed onto ``*-reconciled.csv``.
+Decisions live in a JSON file next to the conflicts, so the reviewed table can be rebuilt at any
+time without the browser.
+
+What an action does depends on whether ``merge`` had joined the two records:
+
+============= ===================================== =====================================
+action        joined into one row                   still two rows
+============= ===================================== =====================================
+keep_first    the first record wins every conflict  join them, the first record wins
+keep_second   the second record wins                join them, the second record wins
+custom        only the listed ``fields`` change     join them, then apply ``fields``
+keep_both     split them into two rows              leave them apart
+unsure        nothing changes, the row is tagged    nothing changes, the rows are tagged
+============= ===================================== =====================================
+
+``fields`` overrides single columns under the first three actions, for example
+``{"year": {"choice": "second"}, "site": {"choice": "custom", "value": "Pian di Cerreto"}}``.
+"""
+
+from __future__ import annotations
+
+from collections import Counter
+from datetime import datetime, timezone
+import hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import re
+import threading
+from typing import Any, Iterable
+import webbrowser
+
+import pandas as pd
+
+from tesci.linkage import cluster_labels
+from tesci.reconcile import CONFLICT_COLUMNS, _as_float, _coordinates, _is_blank_cell
+from tesci.review_page import PAGE
+from tesci.scripts.context import Reader
+from tesci.similarity import haversine_km
+
+ACTIONS = ("keep_first", "keep_second", "keep_both", "custom", "unsure")
+FIELD_CHOICES = ("first", "second", "custom")
+DEFAULT_PORT = 8765
+SECOND_SUFFIX = " (second source)"
+
+Record = tuple[int, int]
+"""A source record: which table it came from (0 or 1) and its position there."""
+
+
+def _text(value: Any) -> str:
+    return "" if _is_blank_cell(value) else str(value)
+
+
+def _key(value: Any) -> str:
+    """What two cells are compared by, so that ``2015`` and ``2015.0`` are the same value."""
+    number = _as_float(value)
+    return _text(value).strip() if number is None else repr(number)
+
+
+def _same(first: Any, second: Any) -> bool:
+    return _key(first) == _key(second)
+
+
+def _text_rows(table: pd.DataFrame) -> list[dict]:
+    return [{c: _text(v) for c, v in row.items()} for row in table.to_dict("records")]
+
+
+def _coordinate_pairs(columns: Iterable[str]) -> list[tuple[str, str]]:
+    """``(latitude, longitude)`` columns, recognised by name."""
+    names = list(columns)
+    pairs = []
+    for name in names:
+        candidates = [name.replace("lat", lon) for lon in ("long", "lon", "lng")] if "lat" in name else []
+        if name == "y":
+            candidates = ["x"]
+        partner = next((c for c in candidates if c in names), None)
+        if partner:
+            pairs.append((name, partner))
+    return pairs
+
+
+def read_table(path: Path) -> pd.DataFrame:
+    """Read a file written by ``merge`` as text, so that untouched cells are written back as is."""
+    return pd.read_csv(path, dtype=str, keep_default_na=False)
+
+
+def _matches_conflicts(sources: list[pd.DataFrame], conflicts: pd.DataFrame) -> bool:
+    first, second = sources[0], sources[-1]
+    sides = (
+        (first, "first_index", "into_column", "first_value"),
+        (second, "second_index", "from_column", "second_value"),
+    )
+    for table, index, column, value in sides:
+        for pos, name, expected in zip(conflicts[index], conflicts[column], conflicts[value]):
+            if name not in table.columns or int(pos) >= len(table):
+                return False
+            if not _same(table[name].iat[int(pos)], expected):
+                return False
+    return True
+
+
+def load_sources(paths: Iterable[Path], conflicts: pd.DataFrame) -> list[pd.DataFrame]:
+    """Read the tables ``merge`` was run on and check that the conflicts came from them."""
+    sources = [Reader(path).load().rename(columns=str.lower) for path in paths]
+    if _matches_conflicts(sources, conflicts):
+        return sources
+    # merge counts positions after dropping identical rows when drop_duplicates is set.
+    sources = [table.drop_duplicates().reset_index(drop=True) for table in sources]
+    if _matches_conflicts(sources, conflicts):
+        return sources
+    raise ValueError(
+        "The conflicts file does not match the sources. Pass the files the merge was run on, in the same order."
+    )
+
+
+def _confidence_level(value: Any) -> str:
+    number = _as_float(value)
+    if number is None:
+        return _text(value).strip().lower()
+    return "high" if number >= 0.8 else "medium" if number >= 0.5 else "low"
+
+
+def load_annotations(path: Path) -> dict[str, dict]:
+    """Read suggestions from a CSV or JSON file, keyed by pair."""
+    if path.suffix.lower() == ".json":
+        content = json.loads(path.read_text(encoding="utf-8"))
+        rows = [{"id": k, **v} for k, v in content.items()] if isinstance(content, dict) else content
+    else:
+        rows = read_table(path).to_dict("records")
+    annotations = {}
+    for row in rows:
+        pair = _text(row.get("id"))
+        if not pair:
+            if _is_blank_cell(row.get("first_index")) or _is_blank_cell(row.get("second_index")):
+                raise ValueError(f"{path.name} needs an id, or first_index and second_index, on every row.")
+            pair = f"{int(float(row['first_index']))}-{int(float(row['second_index']))}"
+        annotations[pair] = {
+            "suggested_action": _text(row.get("suggested_action")),
+            "conflict_category": _text(row.get("conflict_category")),
+            "confidence": _confidence_level(row.get("confidence")),
+            "rationale": _text(row.get("rationale")),
+            "fingerprint": _text(row.get("fingerprint")),
+        }
+    return annotations
+
+
+class _Records:
+    """Looks up which reconciled row holds a source record, and the record's own values."""
+
+    def __init__(self, reconciled: pd.DataFrame | None, sources: list[pd.DataFrame] | None):
+        self.rows: list[dict] = [] if reconciled is None else _text_rows(reconciled)
+        self.columns = [c for c in (reconciled.columns if reconciled is not None else []) if not c.startswith("_tesci_")]
+        self.sources = sources or []
+        kinds = {row["_tesci_source"] for row in self.rows}
+        self.one_table = (
+            "cluster" in kinds or not kinds & {"both", "second"} if self.rows else len(self.sources) == 1
+        )
+        if self.rows and self.sources and not self.one_table and len(self.sources) != 2:
+            raise ValueError("The reconciled table was merged from two sources, so --src is needed twice.")
+        self.members: list[list[Record]] = [self._members(row) for row in self.rows]
+        self.row_of = {record: n for n, members in enumerate(self.members) for record in members}
+        self.known: dict[tuple[Record, str], str] = {}
+        self.ids: dict[Record, str] = {}
+        self.incomplete: set[str] = set()
+        self._names: list[dict[str, str]] = []
+        self._source_columns: list[dict[str, str]] = []
+        self._styles: dict[str, str] = {}
+
+    def record(self, side: int, pos: int) -> Record:
+        return (0 if self.one_table else side, pos)
+
+    def pair(self, item: dict) -> tuple[Record, Record]:
+        return self.record(0, item["first_index"]), self.record(1, item["second_index"])
+
+    def _members(self, row: dict) -> list[Record]:
+        return [
+            self.record(side, int(float(pos)))
+            for side, column in enumerate(("_tesci_first_index", "_tesci_second_index"))
+            for pos in row[column].split(";")
+            if pos
+        ]
+
+    def id_of(self, record: Record) -> str:
+        n = self.row_of[record]
+        row = self.rows[n]
+        firsts = len([p for p in row["_tesci_first_index"].split(";") if p])
+        at = self.members[n].index(record)
+        column, at = ("_tesci_first_id", at) if at < firsts else ("_tesci_second_id", at - firsts)
+        count = firsts if column == "_tesci_first_id" else len(self.members[n]) - firsts
+        ids = [row[column]] if count == 1 else row[column].split(";")
+        return (ids[at] if len(ids) == count else "") or self.ids.get(record, "")
+
+    def name_source_columns(self, mapping: dict[str, str]) -> None:
+        self._names = self._find_names(mapping)
+        self._source_columns = [{target: c for c, target in names.items()} for names in self._names]
+
+    def _find_names(self, mapping: dict[str, str]) -> list[dict[str, str]]:
+        """Work out which reconciled column each source column ended up in.
+
+        ``mapping`` holds the second source's renamed columns seen in the conflicts file. The
+        others are found from the rows only the second source had, which are plain copies.
+        """
+        if not self.sources:
+            return []
+        own = {c: c for c in self.sources[0].columns}
+        if self.one_table or not self.rows:
+            return [own, own if self.one_table else {**{c: c for c in self.sources[1].columns}, **mapping}]
+        second = self.sources[1]
+        copies = [
+            (row, self.members[n][0][1]) for n, row in enumerate(self.rows) if row["_tesci_source"] == "second"
+        ]
+        names = dict(mapping)
+
+        def copied(source_column: str, column: str) -> bool:
+            values = second[source_column]
+            return all(_same(values.iat[pos], row[column]) for row, pos in copies)
+
+        for c in second.columns:
+            if c not in names:
+                same_name = [n for n in (f"{c}{SECOND_SUFFIX}", c) if n in self.columns and copied(c, n)]
+                if same_name:
+                    names[c] = same_name[0]
+        for c in second.columns:
+            if c in names or not any(_text(second[c].iat[pos]) for _, pos in copies):
+                continue
+            found = [n for n in self.columns if n not in names.values() and copied(c, n)]
+            if len(found) == 1:
+                names[c] = found[0]
+        return [own, names]
+
+    def cell(self, record: Record, column: str) -> str | None:
+        """The value a source record had in a column, or None when it cannot be told."""
+        if (record, column) in self.known:
+            return self.known[record, column]
+        n = self.row_of.get(record)
+        if n is not None and len(self.members[n]) == 1:
+            return self.rows[n][column] if column in self.rows[n] else None
+        if not self.sources:
+            return None
+        side, pos = record
+        source_column = self._source_columns[side].get(column)
+        table = self.sources[side]
+        if source_column is None:
+            unplaced = side == 1 and any(c not in self._names[side] for c in table.columns)
+            return None if unplaced else ""
+        return self.styled(column, _text(table[source_column].iat[pos]))
+
+    def styled(self, column: str, value: str) -> str:
+        """Write a whole number the way the rest of the column does, as ``2015`` or ``2015.0``."""
+        if not re.fullmatch(r"-?\d+(\.0)?", value) or column not in self.columns:
+            return value
+        if column not in self._styles:
+            filled = [row[column] for row in self.rows if row[column]]
+            self._styles[column] = (
+                "plain" if not any("." in v for v in filled)
+                else "decimal" if all(re.fullmatch(r"-?\d+\.\d+", v) for v in filled)
+                else ""
+            )
+        style = self._styles[column]
+        if style == "plain":
+            return value.removesuffix(".0")
+        return f"{value}.0" if style == "decimal" and "." not in value else value
+
+
+def _map_points(first: tuple, second: tuple) -> dict | None:
+    points = [[_as_float(v) for v in point] for point in (first, second)]
+    if any(v is None for point in points for v in point):
+        return None
+    if any(abs(lat) > 90 or abs(lon) > 180 for lat, lon in points):
+        return None
+    return {"first": points[0], "second": points[1], "km": round(haversine_km(*points[0], *points[1]), 2)}
+
+
+def build_review_items(
+    conflicts: pd.DataFrame,
+    reconciled: pd.DataFrame | None = None,
+    sources: list[pd.DataFrame] | None = None,
+    annotations: dict[str, dict] | None = None,
+) -> list[dict]:
+    """Group conflict rows into one item per pair of records.
+
+    ``fields`` holds the columns the two records disagree on, and ``context`` the others whose
+    values are known, from the sources or from rows that were never joined. Half of a coordinate
+    whose other half disagrees is a field too, because the two are only correct together.
+    """
+    missing = [c for c in CONFLICT_COLUMNS if c not in conflicts.columns]
+    if missing:
+        raise ValueError(f"Not a conflicts file, missing columns: {', '.join(missing)}.")
+    rows = _text_rows(conflicts)
+    records = _Records(reconciled, sources)
+    records.name_source_columns({row["from_column"]: row["into_column"] for row in rows})
+    for row in rows:
+        records.known[records.record(0, int(row["first_index"])), row["into_column"]] = row["first_value"]
+        records.known[records.record(1, int(row["second_index"])), row["into_column"]] = row["second_value"]
+
+    grouped: dict[tuple[int, int], list[dict]] = {}
+    for row in rows:
+        grouped.setdefault((int(row["first_index"]), int(row["second_index"])), []).append(row)
+
+    if records.columns:
+        columns = records.columns
+    else:
+        named = [name for names in records._names for name in names.values()]
+        columns = list(dict.fromkeys(named + [row["into_column"] for row in rows]))
+    coordinates = _coordinate_pairs(columns)
+
+    items = []
+    for (first_index, second_index), found in grouped.items():
+        head = found[0]
+        item = {
+            "id": f"{first_index}-{second_index}",
+            "first_index": first_index,
+            "second_index": second_index,
+            "first_id": head["first_id"],
+            "second_id": head["second_id"],
+            "bucket": head["bucket"],
+            "match_score": head["match_score"],
+        }
+        first, second = records.pair(item)
+        n = records.row_of.get(first)
+        if records.rows and (n is None or second not in records.row_of):
+            raise ValueError(
+                f"Records {first_index} and {second_index} are not in the reconciled table. "
+                "The conflicts and the reconciled table must come from the same merge."
+            )
+        joined = n == records.row_of[second] if records.rows else head["merged"].lower() == "true"
+        merged_row = records.rows[n] if records.rows and joined else {}
+
+        fields = [
+            {
+                "column": row["into_column"],
+                "from_column": row["from_column"],
+                "first": row["first_value"],
+                "second": row["second_value"],
+                "merged": merged_row.get(row["into_column"], ""),
+                "conflict_type": row["conflict_type"],
+                "similarity_or_distance": row["similarity_or_distance"],
+            }
+            for row in found
+        ]
+        fingerprint = json.dumps([[f["column"], f["first"], f["second"]] for f in fields])
+        conflicting = {f["column"]: f for f in fields}
+
+        points = None
+        for lat, lon in coordinates:
+            involved = {lat, lon} & set(conflicting)
+            if not involved:
+                continue
+            is_geo = any(conflicting[c]["conflict_type"] == "geo_conflict" for c in involved)
+            halves = {c: (records.cell(first, c), records.cell(second, c)) for c in (lat, lon)}
+            if is_geo:
+                # Both points were complete, so a half with no conflict of its own is the same twice.
+                halves = {
+                    c: tuple(merged_row.get(c) if v is None else v for v in pair) for c, pair in halves.items()
+                }
+            for c in {lat, lon} - involved:
+                if None not in halves[c]:
+                    fields.append(
+                        {
+                            "column": c,
+                            "from_column": "",
+                            "first": halves[c][0],
+                            "second": halves[c][1],
+                            "merged": merged_row.get(c, ""),
+                            "conflict_type": "",
+                            "similarity_or_distance": "",
+                        }
+                    )
+            if is_geo and points is None:
+                points = _map_points(*zip(halves[lat], halves[lon]))
+
+        shown = {f["column"] for f in fields}
+        context = []
+        for c in columns:
+            if c in shown:
+                continue
+            values = records.cell(first, c), records.cell(second, c)
+            merged_value = merged_row.get(c, "")
+            if any(values) or merged_value:
+                context.append({"column": c, "first": values[0], "second": values[1], "merged": merged_value})
+
+        item.update(
+            joined=joined,
+            fields=fields,
+            context=context,
+            map=points,
+            pairs={c: partner for pair in coordinates for c, partner in (pair, pair[::-1])},
+            fingerprint=hashlib.sha256(fingerprint.encode()).hexdigest()[:12],
+        )
+        note = (annotations or {}).get(item["id"])
+        if note and note.get("fingerprint") in (None, "", item["fingerprint"]):
+            item["annotation"] = {k: v for k, v in note.items() if k != "fingerprint"}
+        else:
+            item["annotation"] = None
+        items.append(item)
+    return items
+
+
+def validate_decision(decision: Any) -> None:
+    if not isinstance(decision, dict):
+        raise ValueError("A decision must be an object.")
+    action = decision.get("action") or ""
+    if action and action not in ACTIONS:
+        raise ValueError(f'Unknown action "{action}". Use one of {", ".join(ACTIONS)}.')
+    if not isinstance(decision.get("comment") or "", str):
+        raise ValueError("A comment must be text.")
+    fields = decision.get("fields") or {}
+    if not isinstance(fields, dict):
+        raise ValueError('"fields" must map a column to a choice.')
+    for column, field in fields.items():
+        if not isinstance(field, dict) or field.get("choice") not in FIELD_CHOICES:
+            raise ValueError(f'Column "{column}": the choice must be one of {", ".join(FIELD_CHOICES)}.')
+        if field["choice"] == "custom" and not isinstance(field.get("value"), (str, int, float)):
+            raise ValueError(f'Column "{column}": a custom choice needs a value.')
+
+
+def _is_stale(item: dict, decision: dict) -> bool:
+    return decision.get("fingerprint") not in (None, "", item["fingerprint"])
+
+
+def _fold(rows: list[dict], columns: list[str], coordinates: list[tuple[str, str]]) -> dict:
+    """One row from several, taking the first value present and both coordinates from one of them."""
+    out = {c: next((row[c] for row in rows if row[c]), "") for c in columns}
+    for lat, lon in coordinates:
+        out[lat], out[lon] = (_text(v) for v in _coordinates(rows, lat, lon))
+    return out
+
+
+def _split(members: list[Record], apart: set, together: set, conflicting: set) -> list[list[Record]]:
+    """Divide records so that no pair in ``apart`` shares a group.
+
+    A record that may stay with several groups joins the one a reviewer paired it with, or else
+    the one it disagrees with least.
+    """
+    groups: list[list[Record]] = []
+    for record in members:
+
+        def links(group: list[Record], pairs: set) -> int:
+            return sum(frozenset((record, other)) in pairs for other in group)
+
+        allowed = [n for n, group in enumerate(groups) if not links(group, apart)]
+        if allowed:
+            best = min(allowed, key=lambda n: (-links(groups[n], together), links(groups[n], conflicting), n))
+            groups[best].append(record)
+        else:
+            groups.append([record])
+    return groups
+
+
+class _Votes:
+    """Collects the values reviewers preferred for one output row and settles each column."""
+
+    def __init__(self) -> None:
+        self.custom: dict[str, str] = {}
+        self.won: dict[tuple[str, ...], dict[tuple, tuple]] = {}
+        self.lost: dict[tuple[str, ...], set[tuple]] = {}
+        self.contradictions: set[str] = set()
+
+    def prefer(self, columns: tuple[str, ...], winner: tuple, loser: tuple) -> None:
+        won, lost = tuple(map(_key, winner)), tuple(map(_key, loser))
+        self.won.setdefault(columns, {}).setdefault(won, winner)
+        if won != lost:
+            self.lost.setdefault(columns, set()).add(lost)
+
+    def write(self, column: str, value: str) -> None:
+        if self.custom.setdefault(column, value) != value:
+            self.contradictions.add(column)
+
+    def settle(self, row: dict) -> None:
+        for columns in sorted(self.won, key=len, reverse=True):
+            current = tuple(_key(row[c]) for c in columns)
+            unbeaten = {k: v for k, v in self.won[columns].items() if k not in self.lost.get(columns, ())}
+            if len(unbeaten) != 1:
+                self.contradictions.update(columns)
+            if unbeaten and current not in unbeaten:
+                row.update(zip(columns, next(iter(unbeaten.values()))))
+        row.update(self.custom)
+
+
+def _collect_votes(
+    votes: _Votes, item: dict, decision: dict, records: _Records, coordinates: list[tuple[str, str]]
+) -> None:
+    pair = records.pair(item)
+    fields = {f["column"]: f for f in item["fields"]}
+    overrides = decision.get("fields") or {}
+    unknown = sorted(set(overrides) - set(records.columns))
+    if unknown:
+        raise ValueError(f"Decision {item['id']} names columns the reconciled table does not have: {', '.join(unknown)}.")
+
+    default = {"keep_first": "first", "keep_second": "second"}.get(decision["action"])
+    choices = {c: {"choice": default} for c in fields} if default else {}
+    choices.update(overrides)
+
+    def values(column: str) -> tuple[str, str] | None:
+        found = (
+            (fields[column]["first"], fields[column]["second"])
+            if column in fields
+            else tuple(records.cell(record, column) for record in pair)
+        )
+        return None if None in found else tuple(records.styled(column, v) for v in found)
+
+    def prefer(columns: tuple[str, ...], choice: str) -> None:
+        known = [values(c) for c in columns]
+        if None in known:
+            raise ValueError(f"Decision {item['id']} picks a value of {', '.join(columns)} that needs --src to look up.")
+        first, second = zip(*known)
+        votes.prefer(columns, *((first, second) if choice == "first" else (second, first)))
+
+    for lat, lon in coordinates:
+        for column, partner in ((lat, lon), (lon, lat)):
+            follows = column in overrides and partner not in overrides and values(partner) is not None
+            if follows and overrides[column]["choice"] != "custom":
+                choices[partner] = overrides[column]
+        kinds = {choices[c]["choice"] for c in (lat, lon) if c in choices}
+        if lat in choices and lon in choices and len(kinds) == 1 and "custom" not in kinds:
+            prefer((lat, lon), kinds.pop())
+            del choices[lat], choices[lon]
+    for column, field in choices.items():
+        if field["choice"] == "custom":
+            votes.write(column, str(field["value"]))
+        else:
+            prefer((column,), field["choice"])
+
+
+def apply_review_decisions(
+    reconciled: pd.DataFrame,
+    items: list[dict],
+    decisions: dict[str, dict],
+    sources: list[pd.DataFrame] | None = None,
+) -> tuple[pd.DataFrame, dict]:
+    """Replay decisions onto a reconciled table and return it with a summary.
+
+    The same inputs always give the same table. Decisions made on other values than the items now
+    hold are left out and counted as ``stale_decisions``.
+
+    Splitting a row needs the original records. Without ``sources``, cells the conflicts file does
+    not mention keep the joined value on both rows, and ``columns_not_restored`` lists them.
+    """
+    records = _Records(reconciled, sources)
+    mapping = {}
+    for item in items:
+        first, second = records.pair(item)
+        records.ids.update({first: item["first_id"], second: item["second_id"]})
+        for f in item["fields"]:
+            records.known[first, f["column"]] = f["first"]
+            records.known[second, f["column"]] = f["second"]
+        mapping.update({f["from_column"]: f["column"] for f in item["fields"] if f["from_column"]})
+    records.name_source_columns(mapping)
+    coordinates = _coordinate_pairs(records.columns)
+
+    decided: list[tuple[dict, dict]] = []
+    stale = 0
+    for item in items:
+        decision = decisions.get(item["id"])
+        if not decision:
+            continue
+        validate_decision(decision)
+        if _is_stale(item, decision):
+            stale += 1
+        elif decision.get("action") or decision.get("comment"):
+            decided.append((item, decision))
+
+    def pair_key(item: dict) -> frozenset:
+        return frozenset(records.pair(item))
+
+    joining = [(i, d) for i, d in decided if d.get("action") in ("keep_first", "keep_second", "custom")]
+    together = {pair_key(i) for i, _ in joining}
+    apart = {pair_key(i) for i, d in decided if d.get("action") == "keep_both"}
+    conflicting = {pair_key(i) for i in items}
+    losses = Counter(
+        records.row_of[records.pair(i)[0 if d["action"] == "keep_second" else 1]]
+        for i, d in joining
+        if d["action"] != "custom" and not i["joined"]
+    )
+
+    labels = cluster_labels(
+        len(records.rows), [tuple(records.row_of[r] for r in records.pair(i)) for i, _ in joining]
+    )
+    components: dict[int, list[int]] = {}
+    for n, label in enumerate(labels):
+        components.setdefault(int(label), []).append(n)
+
+    group_of: dict[Record, int] = {}
+    groups: list[tuple[list[int], list[Record]]] = []
+    for origins in components.values():
+        origins = sorted(origins, key=lambda n: (losses[n], n))
+        members = [record for n in origins for record in records.members[n]]
+        for group in _split(members, apart, together, conflicting) if apart else [members]:
+            group_of.update(dict.fromkeys(group, len(groups)))
+            groups.append((origins, group))
+
+    votes: dict[int, _Votes] = {}
+    contradictions = 0
+    for item, decision in joining:
+        homes = {group_of[r] for r in records.pair(item)}
+        if len(homes) > 1:
+            contradictions += 1
+            continue
+        _collect_votes(votes.setdefault(homes.pop(), _Votes()), item, decision, records, coordinates)
+
+    tags: dict[int, list[tuple[str, str]]] = {}
+    for item, decision in decided:
+        for n in sorted({group_of[r] for r in records.pair(item)}):
+            tags.setdefault(n, []).append((decision.get("action") or "", (decision.get("comment") or "").strip()))
+    inside: dict[int, list[dict]] = {}
+    for item in items:
+        homes = {group_of[r] for r in records.pair(item)}
+        if len(homes) == 1:
+            inside.setdefault(homes.pop(), []).append(item)
+
+    def part(n: int, group: set[Record]) -> dict:
+        """What a reconciled row contributes to a group that holds only some of its records."""
+        row = records.rows[n]
+        mine = [r for r in records.members[n] if r in group]
+        if len(mine) == len(records.members[n]):
+            return row
+        own = []
+        for record in mine:
+            values = {c: records.cell(record, c) for c in records.columns}
+            records.incomplete.update(c for c, v in values.items() if v is None and row[c])
+            own.append({c: row[c] if v is None else v for c, v in values.items()})
+        out = _fold(own, records.columns, coordinates)
+        paired = {c for pair in coordinates for c in pair}
+        for columns in coordinates + [(c,) for c in records.columns if c not in paired]:
+            if any(all(_same(row[c], r[c]) for c in columns) for r in own):
+                out.update((c, row[c]) for c in columns)
+        return out
+
+    rows = []
+    for n, (origins, group) in enumerate(groups):
+        held = set(group)
+        origins = [o for o in origins if held & set(records.members[o])]
+        whole = len(origins) == 1 and len(group) == len(records.members[origins[0]])
+        if whole:
+            row = dict(records.rows[origins[0]])
+        else:
+            row = _fold([part(o, held) for o in origins], records.columns, coordinates)
+        if n in votes:
+            votes[n].settle(row)
+            contradictions += len(votes[n].contradictions)
+        if not whole:
+            row.update(_describe_group(records, group, inside.get(n, []), together))
+        actions = dict.fromkeys(a for a, _ in tags.get(n, []) if a)
+        comments = dict.fromkeys(c for _, c in tags.get(n, []) if c)
+        row["_tesci_review_status"] = ";".join(actions)
+        row["_tesci_review_comment"] = " | ".join(comments)
+        rows.append(row)
+
+    columns = list(dict.fromkeys([*reconciled.columns, "_tesci_review_status", "_tesci_review_comment"]))
+    before = [set(m) for m in records.members]
+    summary = {
+        "rows": len(rows),
+        "decisions": dict(sorted(Counter(d["action"] for _, d in decided if d.get("action")).items())),
+        "not_reviewed": len(items) - sum(1 for _, d in decided if d.get("action")),
+        "rows_joined": sum(1 for origins, group in groups if not any(set(group) <= m for m in before)),
+        "rows_split": sum(len({group_of[r] for r in m}) > 1 for m in records.members),
+        "contradictions": contradictions,
+        "stale_decisions": stale,
+        "unknown_decisions": len(set(decisions) - {item["id"] for item in items}),
+        "columns_not_restored": sorted(records.incomplete),
+    }
+    return pd.DataFrame(rows, columns=columns), summary
+
+
+def _describe_group(records: _Records, group: list[Record], items: list[dict], together: set) -> dict:
+    """The ``_tesci_`` columns of a row the review created."""
+    if records.one_table:
+        first, second = group[:1], group[1:]
+    else:
+        first, second = ([r for r in group if r[0] == side] for side in (0, 1))
+    if len(group) == 1:
+        source = "first_unmerged" if first else "second_unmerged"
+    elif records.one_table:
+        source = "cluster"
+    else:
+        source = "both" if first and second else "first" if first else "second"
+    scores = [_as_float(i["match_score"]) for i in items if frozenset(records.pair(i)) in together]
+    scores = [s for s in scores if s is not None]
+
+    def joined(values: Iterable[Any]) -> str:
+        values = [str(v) for v in values]
+        return ";".join(values) if any(values) else ""
+
+    return {
+        "_tesci_source": source,
+        "_tesci_first_id": joined(records.id_of(r) for r in first),
+        "_tesci_second_id": joined(records.id_of(r) for r in second),
+        "_tesci_first_index": joined(r[1] for r in first),
+        "_tesci_second_index": joined(r[1] for r in second),
+        "_tesci_match_score": str(min(scores)) if scores else "",
+        "_tesci_conflict_count": str(sum(bool(f["conflict_type"]) for i in items for f in i["fields"])),
+    }
+
+
+class ReviewSession:
+    """The files behind one review: what to decide, the decisions so far, and the export."""
+
+    def __init__(
+        self,
+        conflicts_path: Path,
+        decisions_path: Path,
+        source_paths: Iterable[Path] = (),
+        reconciled_path: Path | None = None,
+        annotations_path: Path | None = None,
+        out_path: Path | None = None,
+    ):
+        conflicts = read_table(conflicts_path)
+        source_paths = list(source_paths)
+        self.names = [p.name for p in source_paths]
+        self.title = conflicts_path.name
+        self.decisions_path = decisions_path
+        self.out_path = out_path
+        self.reconciled = read_table(reconciled_path) if reconciled_path else None
+        self.sources = load_sources(source_paths, conflicts) if source_paths else None
+        annotations = load_annotations(annotations_path) if annotations_path else None
+        self.items = build_review_items(conflicts, self.reconciled, self.sources, annotations)
+        self._by_id = {item["id"]: item for item in self.items}
+        self._lock = threading.Lock()
+        self.load_decisions()
+
+    def load_decisions(self) -> dict[str, dict]:
+        if not self.decisions_path.exists():
+            return {}
+        try:
+            decisions = json.loads(self.decisions_path.read_text(encoding="utf-8"))
+        except ValueError as e:
+            raise ValueError(f"{self.decisions_path} is not valid JSON: {e}") from e
+        if not isinstance(decisions, dict):
+            raise ValueError(f"{self.decisions_path} must hold an object keyed by pair.")
+        return decisions
+
+    def save_decisions(self, changes: dict[str, dict | None]) -> dict[str, dict | None]:
+        """Merge changes into the decisions file and return the entries as saved.
+
+        Keys an entry leaves out keep their saved value, and None removes the decision.
+        """
+        with self._lock:
+            decisions = self.load_decisions()
+            saved: dict[str, dict | None] = {}
+            for pair, change in changes.items():
+                if pair not in self._by_id:
+                    raise ValueError(f'There is no pair "{pair}" in this review.')
+                if change is None:
+                    decisions.pop(pair, None)
+                    saved[pair] = None
+                    continue
+                validate_decision(change)
+                entry = {**decisions.get(pair, {})}
+                entry.update({k: change[k] for k in ("action", "fields", "comment") if k in change})
+                entry["fingerprint"] = self._by_id[pair]["fingerprint"]
+                entry["updated"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+                decisions[pair] = saved[pair] = entry
+            self.decisions_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.decisions_path.with_name(self.decisions_path.name + ".tmp")
+            tmp.write_text(json.dumps(decisions, indent=1, ensure_ascii=False), encoding="utf-8")
+            tmp.replace(self.decisions_path)
+            return saved
+
+    def export(self) -> dict:
+        if self.reconciled is None or self.out_path is None:
+            raise ValueError("Pass --reconciled to export a reviewed table.")
+        reviewed, summary = apply_review_decisions(self.reconciled, self.items, self.load_decisions(), self.sources)
+        self.out_path.parent.mkdir(parents=True, exist_ok=True)
+        reviewed.to_csv(self.out_path, index=False, encoding="utf-8", lineterminator="\n")
+        return {"out": str(self.out_path), **summary}
+
+
+class _Server(ThreadingHTTPServer):
+    daemon_threads = True
+    # On Windows this option lets a second review bind a port that is already in use.
+    allow_reuse_address = os.name != "nt"
+
+
+def make_server(session: ReviewSession, port: int = DEFAULT_PORT) -> ThreadingHTTPServer:
+    """A server for one review, reachable from this machine only."""
+    meta = {
+        "title": session.title,
+        "first": session.names[0] if session.names else "First record",
+        "second": session.names[-1] if session.names else "Second record",
+        "out": session.out_path.name if session.reconciled is not None and session.out_path else "",
+    }
+    page = PAGE.replace("__META__", json.dumps(meta).replace("<", "\\u003c"))
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def _send(self, status: int, body: Any, kind: str = "application/json") -> None:
+            data = (body if isinstance(body, str) else json.dumps(body)).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", f"{kind}; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "DENY")
+            self.end_headers()
+            self.wfile.write(data)
+
+        def _is_local(self) -> bool:
+            # Any website can send requests to localhost, so one that did not come from this page is refused.
+            hosts = {f"{name}:{self.server.server_port}" for name in ("127.0.0.1", "localhost")}
+            origin = self.headers.get("Origin")
+            return self.headers.get("Host") in hosts and (origin is None or origin in {f"http://{h}" for h in hosts})
+
+        def do_GET(self):
+            if not self._is_local():
+                return self._send(403, {"error": "Open the review at its own address."})
+            if self.path == "/":
+                return self._send(200, page, "text/html")
+            if self.path == "/api/items":
+                return self._send(200, session.items)
+            if self.path == "/api/decisions":
+                return self._answer(session.load_decisions)
+            return self._send(404, {"error": "Not found."})
+
+        def do_POST(self):
+            is_json = (self.headers.get("Content-Type") or "").split(";")[0].strip() == "application/json"
+            if not self._is_local() or not is_json:
+                return self._send(403, {"error": "Refused."})
+            raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            if self.path == "/api/decision":
+                return self._answer(lambda: session.save_decisions(json.loads(raw)))
+            if self.path == "/api/export":
+                return self._answer(session.export)
+            return self._send(404, {"error": "Not found."})
+
+        def _answer(self, action) -> None:
+            try:
+                result = action()
+            except (ValueError, TypeError, AttributeError) as e:
+                self._send(400, {"error": str(e)})
+            except OSError as e:
+                self._send(500, {"error": f"{type(e).__name__}: {e}"})
+            else:
+                self._send(200, result)
+
+    return _Server(("127.0.0.1", port), Handler)
+
+
+def serve(session: ReviewSession, port: int = DEFAULT_PORT, open_browser: bool = True) -> None:
+    """Serve the review until interrupted."""
+    server = make_server(session, port)
+    url = f"http://127.0.0.1:{server.server_port}/"
+    print(f"{len(session.items)} pairs to review at {url} (Ctrl+C to stop)")
+    print(f"Decisions are saved to {session.decisions_path}")
+    if open_browser:
+        threading.Timer(0.5, webbrowser.open, (url,)).start()
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()

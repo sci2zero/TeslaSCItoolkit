@@ -18,6 +18,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `*-conflicts.csv`.
 - Similarity: `preprocess.strip_tags` removes HTML, XML and MathML markup, and
   `preprocess.remove` deletes literal text.
+- Similarity: `tesci similarity review` shows the conflicts of a merge in a browser, one card per
+  pair of records, and applies the decisions to the reconciled table. `--apply-only` replays saved
+  decisions without the browser.
 
 ## Fixed
 
