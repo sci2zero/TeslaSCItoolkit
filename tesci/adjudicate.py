@@ -215,9 +215,10 @@ class DecisionCache:
 
     def put(self, key: str, decision: dict, meta: dict) -> None:
         entry = {"key": key, "decision": decision, "meta": meta}
-        self._entries[key] = entry
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        with self.path.open("a", encoding="utf-8") as fh:
+        # Two handles appending at once can overwrite each other's line.
+        with self._lock, self.path.open("a", encoding="utf-8") as fh:
+            self._entries[key] = entry
             fh.write(json.dumps(entry, sort_keys=True) + "\n")
 
     def __len__(self) -> int:

@@ -161,3 +161,8 @@ cython_debug/
 
 
 .exporter/adult.csv
+.claude
+CLAUDE.md
+.tesci/
+TODO.md
+example-commands.md

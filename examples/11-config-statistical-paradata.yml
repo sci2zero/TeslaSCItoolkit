@@ -1,0 +1,60 @@
+description: >
+  "Two-stage consolidation with zero-label Fellegi-Sunter linkage, 1-to-1 bipartite
+  assignment, top-2 + exact-DOI blocking (Stage 1), and non-destructive field coalescing
+  with consolidation paradata conflict export (Stage 2)."
+
+join:
+  similarity: yes
+  similarity_config:
+    merge:
+      id_columns:
+        first: "UT (Unique WOS ID)"
+        second: "EID"
+      decision:
+        method: fellegi_sunter
+        threshold: 0.5
+        potential_threshold: 0.2
+        one_to_one: yes
+        top_k: 2
+        exact_blocking_columns:
+          - from_: "DOI"
+            into_: "DOI"
+      reconcile:
+        enabled: yes
+        prefer: first
+        field_rules:
+          "times cited, wos core": max
+        include_potential_conflicts: yes
+      columns:
+        - from_: "Title"
+          into_: "Article Title"
+          preprocess:
+            truncate_after:
+              - "; "
+          similarity:
+            above: 90
+            cutoff: 75
+            preprocess: yes
+          is_reference: yes
+        - from_: "Authors"
+          into_: "Authors"
+          similarity:
+            above: 80
+            cutoff: 40
+            preprocess: yes
+        - from_: "Year"
+          into_: "Publication Year"
+          similarity:
+            above: 100
+            cutoff: 100
+            preprocess: yes
+        - from_: "DOI"
+          into_: "DOI"
+          is_identifier: yes
+          similarity:
+            above: 100
+            cutoff: 100
+            preprocess: yes
+
+data:
+  dest: merged.xlsx
