@@ -43,6 +43,10 @@ logger = logging.getLogger(__name__)
 # grows with the square of the group, and a title like "Editorial" can link thousands of rows.
 MAX_FULLY_COMPARED = 50
 
+# Below this share of matches, the label-free match class starts to absorb pairs that agree on a
+# single common value.
+LOW_PREVALENCE = 0.25
+
 DECISION_METHODS = ("threshold", "fellegi_sunter", "learned")
 
 
@@ -166,29 +170,31 @@ def generate_candidate_pairs(
     best_ref_score: dict[tuple[int, int], float] = {}
 
     if self_dedup:
-        # Scoring is symmetric, so querying each row once covers both directions.
-        processed = {pos: utils.default_process(str(value)) for pos, value in first_choices.items()}
-        for pos, query in processed.items():
-            hits = process.extract(query, processed, scorer=fuzz.QRatio, processor=None, limit=top_k + 1)
-            others = [(int(other), float(sc)) for _, sc, other in hits if int(other) != pos]
-            for other, sc in others[:top_k]:
-                best_ref_score[(min(pos, other), max(pos, other))] = sc
-        # top_k keeps only some of several identical values, which could hide the true duplicate.
-        identical: dict[str, list[int]] = {}
-        for pos, value in processed.items():
-            if value:
-                identical.setdefault(value, []).append(pos)
-        for value, rows in identical.items():
+        # Neighbours are ranked by distinct value: with rows, several identical ones could fill
+        # top_k and hide the true duplicate behind the first of them.
+        rows_with: dict[str, list[int]] = {}
+        for pos, value in first_choices.items():
+            rows_with.setdefault(utils.default_process(str(value)), []).append(pos)
+        for value, rows in rows_with.items():
             if len(rows) > MAX_FULLY_COMPARED:
                 logger.warning(
-                    '%d rows share the reference value "%s"; only the nearest are compared. Add '
-                    "exact_blocking_columns or a higher top_k to compare more of them.",
+                    '%d rows share the reference value "%s"; each is compared only with the first. '
+                    "Add exact_blocking_columns to compare more of them.",
                     len(rows),
                     value,
                 )
-                continue
-            for pair in combinations(sorted(rows), 2):
-                best_ref_score[pair] = 100.0
+                same = [(rows[0], other) for other in rows[1:]]
+                rows_with[value] = rows[:1]
+            else:
+                same = list(combinations(rows, 2))
+            best_ref_score.update((pair, 100.0) for pair in same if value)
+        values = list(rows_with)
+        for i, value in enumerate(values):
+            hits = process.extract(value, values, scorer=fuzz.QRatio, processor=None, limit=top_k + 1)
+            for other, sc, _ in [hit for hit in hits if hit[2] != i][:top_k]:
+                for a in rows_with[value]:
+                    for b in rows_with[other]:
+                        best_ref_score[(min(a, b), max(a, b))] = float(sc)
     elif first_choices and second_choices:
         for pos2, query2 in second_choices.items():
             hits = process.extract(
@@ -501,6 +507,13 @@ def fit_fellegi_sunter_em(
             "Fellegi-Sunter put all %d candidate pairs in one class, so it could not tell matches "
             "from non-matches. Compare more columns or records, or use another decision method.",
             n,
+        )
+    elif best_model["pi"] < LOW_PREVALENCE:
+        logger.warning(
+            "Fellegi-Sunter estimates that only %.0f%% of the candidate pairs match. Without labels "
+            "it is unreliable when matches are this rare: raise decision.threshold to 0.95, or label "
+            "some pairs and use the learned method.",
+            100 * best_model["pi"],
         )
     return best_model
 

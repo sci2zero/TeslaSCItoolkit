@@ -28,6 +28,7 @@ from tesci.linkage import (
     is_identifier_column,
     normalise_identifier,
 )
+from tesci.markup import strip_markup_text
 
 logger = logging.getLogger(__name__)
 
@@ -243,8 +244,8 @@ def _compare_pair(
                     conflict_type = "numeric_conflict"
                     metric_val = round(abs(n1 - n2), 4)
             elif str(val1).strip() != str(val2).strip():
-                norm1 = utils.default_process(str(val1))
-                norm2 = utils.default_process(str(val2))
+                norm1 = utils.default_process(strip_markup_text(str(val1)))
+                norm2 = utils.default_process(strip_markup_text(str(val2)))
                 if norm1 == norm2 or same_identifier:
                     if include_formatting:
                         conflict_type = "formatting_or_case_only"

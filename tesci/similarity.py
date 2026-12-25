@@ -1,5 +1,4 @@
 from enum import Enum
-import html
 from itertools import combinations
 import logging
 import math
@@ -27,6 +26,7 @@ from tesci.linkage import (
     select_active_band_indices,
     validate_decision_config,
 )
+from tesci.markup import strip_markup_text
 from tesci.reconcile import reconcile_and_audit, validate_reconcile_config
 from tesci.scripts.context import Config, DataSource, JoinSource, Reader
 from tesci.types import FuzzyColumnCandidates, MatchesPerColumn
@@ -128,22 +128,6 @@ def safe_remove(df, col, remove):
     if col in df.columns:
         for text in [remove] if isinstance(remove, str) else remove:
             _strip_substring(df, col, str(text))
-
-
-_ANNOTATION = re.compile(
-    r"<((?:\w+:)?annotation(?:-xml)?)\b[^<>]*>.*?</\1\s*>", re.IGNORECASE | re.DOTALL
-)
-# A tag name must follow "<" directly, so "p < 0.05 and q > 2" is left alone.
-_TAG = re.compile(r"</?[A-Za-z][^<>]*>")
-
-
-def strip_markup_text(text: str) -> str:
-    """Plain text of a title carrying HTML, XML or MathML markup.
-
-    MathML annotations repeat the formula as TeX, so they are dropped with their content.
-    """
-    text = _TAG.sub("", _ANNOTATION.sub("", text))
-    return " ".join(html.unescape(text).split())
 
 
 def safe_strip_tags(df, col):
@@ -513,6 +497,15 @@ def _match_labels_to_candidates(
         elif yv == 0:
             neg_sets.add(k)
 
+    if self_dedup and not has_explicit_negatives:
+        # Listing a-b and b-c as duplicates also says that a and c are.
+        ids = {value: i for i, value in enumerate(sorted({v for k in pos_sets for v in k}))}
+        labels = cluster_labels(len(ids), [[ids[v] for v in k] for k in pos_sets if len(k) == 2])
+        groups: dict[int, list[str]] = {}
+        for value, i in ids.items():
+            groups.setdefault(int(labels[i]), []).append(value)
+        pos_sets = {frozenset(pair) for group in groups.values() for pair in combinations(group, 2)}
+
     idx_list, y_list = [], []
     for idx, row in features_df.iterrows():
         id1 = _id_text(df1.iloc[int(row["first_index"])].get(first_id_col, ""))
@@ -655,6 +648,13 @@ def _undecided_cluster_pairs(
     members: dict[int, list[int]] = {}
     for pos, root in enumerate(cluster_labels(n_rows, links)):
         members.setdefault(int(root), []).append(pos)
+    largest = max(map(len, members.values()), default=0)
+    if largest > MAX_FULLY_COMPARED:
+        logger.warning(
+            "A group of %d merged rows is too large to list every pair. The pairs file has only "
+            "the compared ones, so evaluating against it understates recall.",
+            largest,
+        )
     return [
         pair
         for rows in members.values()

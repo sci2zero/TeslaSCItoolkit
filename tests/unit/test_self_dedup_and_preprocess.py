@@ -9,13 +9,14 @@ import pytest
 
 from tesci.api.providers import openalex
 from tesci.linkage import assign_self_dedup_clusters, generate_candidate_pairs
+from tesci.markup import strip_markup_text
 from tesci.reconcile import reconcile_and_audit
 from tesci.similarity import (
     _preprocess_data,
     column_distance,
     safe_remove,
     safe_replace,
-    strip_markup_text,
+    _match_labels_to_candidates,
 )
 from tests.helpers import merge_column
 
@@ -225,6 +226,9 @@ def test_label_replacement_leaves_longer_values_alone():
         ("Effects at p < 0.05 and q > 2", "Effects at p < 0.05 and q > 2"),
         ('<math>\n <mi>k</mi><annotation encoding="TeX">$k$</annotation></math>  means', "k means"),
         ("Plain title", "Plain title"),
+        ("Growth at T<Tc and P>Pc", "Growth at T<Tc and P>Pc"),
+        ("Part one<br/>Part two", "Part one Part two"),
+        ('<p class="x">One</p><p>Two</p>', "One Two"),
     ],
 )
 def test_strip_markup_text(raw, plain):
@@ -381,3 +385,29 @@ def test_training_respects_the_self_dedup_setting_and_one_id_column(tesci_projec
     assert exported.exit_code == 0, exported.output
     assert (pd.read_csv(queue)["first_index"] < pd.read_csv(queue)["second_index"]).all()
     assert trained.exit_code == 0, trained.output
+
+
+def test_a_variant_title_reaches_every_row_sharing_the_nearest_title():
+    df = pd.DataFrame({"title": ["graph neural networks", "graph neural networks", "graph neural networkss"]})
+
+    pairs = generate_candidate_pairs(df, df, REFERENCE, top_k=1, self_dedup=True)
+
+    assert {(a, b) for a, b, _ in pairs} == {(0, 1), (0, 2), (1, 2)}
+
+
+def test_titles_differing_only_in_markup_are_not_a_conflict():
+    df = pd.DataFrame({"title": ["TiO<sub>2</sub> thick film sensor", "TiO2 thick film sensor"]})
+    link = [{"first_index": 0, "second_index": 1, "merged": True, "bucket": "exact"}]
+
+    assert reconcile_and_audit(df, df, [REFERENCE], link, column_distance, self_dedup=True)[1].empty
+
+
+def test_a_duplicates_only_label_file_is_read_transitively(tmp_path):
+    features = pd.DataFrame({"first_index": [0, 0, 1, 0], "second_index": [1, 2, 2, 3]})
+    df = pd.DataFrame({"id": list("abcd")})
+    path = tmp_path / "gold.csv"
+    path.write_text("one,two\na,b\nb,c\n", encoding="utf-8")
+
+    _, y = _match_labels_to_candidates(features, df, df, path, "id", "id", self_dedup=True)
+
+    assert y.tolist() == [1, 1, 1, 0]
