@@ -15,11 +15,13 @@ DEFAULT_SORT = "publication_date:asc"
 
 def _paginated_url(url: str) -> str:
     """Add the cursor, and a stable sort order when the query does not set one."""
-    params = parse_qs(urlparse(url).query, keep_blank_values=True)
+    parsed = urlparse(url)
+    params = parse_qs(parsed.query, keep_blank_values=True)
     extra = []
     if "cursor" not in params:
         extra.append("cursor=*")
-    if "sort" not in params:
+    # Other entities, such as authors, have no publication date to sort by.
+    if "sort" not in params and parsed.path.rstrip("/").endswith("/works"):
         extra.append(f"sort={DEFAULT_SORT}")
     if not extra:
         return url

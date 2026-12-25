@@ -21,7 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Fixed
 
-- Similarity: `preprocess.replace` with an empty replacement strips the text wherever it occurs, so
+- Similarity: `preprocess.replace` strips a URL prefix mapped to nothing, so
   `"https://doi.org/": ""` now works. Other replacements still apply to whole values only.
 - Download: OpenAlex results are requested in a stable order, repeated work ids are dropped, and a
   failed request reports the reason.

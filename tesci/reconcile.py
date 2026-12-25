@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from functools import lru_cache
 from itertools import combinations
+import logging
 from typing import Any
 
 import numpy as np
@@ -21,11 +22,14 @@ import pandas as pd
 from rapidfuzz import fuzz, utils
 
 from tesci.linkage import (
+    MAX_FULLY_COMPARED,
     assign_one_to_one,
     cluster_labels,
     is_identifier_column,
     normalise_identifier,
 )
+
+logger = logging.getLogger(__name__)
 
 PREFER_MODES = ("first", "second", "most_complete")
 FIELD_RULES = ("first", "second", "max", "min")
@@ -555,7 +559,18 @@ def _reconcile_clusters(
                 }
             )
 
-    member_pairs = [pair for members in clusters.values() for pair in combinations(members, 2)]
+    member_pairs: list[tuple[int, int]] = []
+    for members in clusters.values():
+        if len(members) <= MAX_FULLY_COMPARED:
+            member_pairs.extend(combinations(members, 2))
+            continue
+        logger.warning(
+            "%d rows were merged into one, starting at row %d. Conflicts are only listed against "
+            "that row. A group this large usually means the match rules are too loose.",
+            len(members),
+            members[0],
+        )
+        member_pairs.extend((members[0], other) for other in members[1:])
     potential_pairs = [
         pair
         for pair, d in sorted(decisions.items())
@@ -564,6 +579,12 @@ def _reconcile_clusters(
     for order, pair in enumerate(member_pairs + potential_pairs):
         merged = order < len(member_pairs)
         audit(*pair, str(decisions.get(pair, {}).get("bucket", "transitive")), merged, order)
+
+    scores_by_cluster: dict[int, list[float]] = {}
+    for (a, b), decision in decisions.items():
+        score = score_of(decision)
+        if labels[a] == labels[b] and score is not None:
+            scores_by_cluster.setdefault(int(labels[a]), []).append(score)
 
     one_sided_missing: dict[str, int] = {}
     rows: list[dict] = []
@@ -587,11 +608,7 @@ def _reconcile_clusters(
             source = {"first": members, "second": members[::-1]}.get(rules.get(lat), ordered)
             out_row[lat], out_row[lon] = _coordinates([row_at(pos) for pos in source], lat, lon)
         others = ordered[1:]
-        scores = [
-            score
-            for pair in combinations(members, 2)
-            if (score := score_of(decisions.get(pair, {}))) is not None
-        ]
+        scores = scores_by_cluster.get(root, [])
         out_row["_tesci_source"] = "cluster" if others else "first"
         out_row["_tesci_first_id"] = id_of(ordered[0])
         out_row["_tesci_second_id"] = ";".join(str(id_of(pos)) for pos in others) if id_col and others else None

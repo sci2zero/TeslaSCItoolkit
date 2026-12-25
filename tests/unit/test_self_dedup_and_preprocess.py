@@ -207,11 +207,11 @@ def test_removal_never_eats_into_a_blank_and_blanks_an_emptied_cell():
 
 
 def test_label_replacement_leaves_longer_values_alone():
-    df = pd.DataFrame({"type": ["Editorial", "Editorial Material"]})
+    df = pd.DataFrame({"type": ["Editorial", "Editorial Material", "nanotube", "-"]})
 
-    safe_replace(df, "type", {"Editorial": "Editorial Material"})
+    safe_replace(df, "type", {"Editorial": "Editorial Material", "nan": "", "-": ""})
 
-    assert df["type"].tolist() == ["Editorial Material", "Editorial Material"]
+    assert df["type"].tolist() == ["Editorial Material", "Editorial Material", "nanotube", ""]
 
 
 @pytest.mark.parametrize(
@@ -267,6 +267,7 @@ def test_failed_download_reports_the_reason(tesci_project, monkeypatch):
     ("url", "expected_sort"),
     [
         ("https://api.openalex.org/works", openalex.DEFAULT_SORT),
+        ("https://api.openalex.org/authors", None),
         ("https://api.openalex.org/works?filter=type:article", openalex.DEFAULT_SORT),
         ("https://api.openalex.org/works?sort=relevance_score:desc&cursor=*", "relevance_score:desc"),
     ],
@@ -295,7 +296,7 @@ def test_download_pages_in_a_stable_order_and_drops_repeated_ids(tesci_project, 
 
     assert tesci_project.read_output("works.csv")["id"].tolist() == ["W1", "W2", "W3"]
     assert [query["cursor"] for query in requested] == [["*"], ["abc"]]
-    assert all(query["sort"] == [expected_sort] for query in requested)
+    assert all(query.get("sort", [None]) == [expected_sort] for query in requested)
 
 
 def test_cluster_coordinates_come_from_one_row_and_record_ids_are_not_conflicts():
@@ -312,3 +313,71 @@ def test_cluster_coordinates_come_from_one_row_and_record_ids_are_not_conflicts(
 
     assert reconciled[["lat", "lon"]].values.tolist() == [[10.0, 20.0]]
     assert "id" not in set(conflicts["into_column"])
+
+
+def test_unescaped_angle_brackets_survive_when_both_sides_name_one_column():
+    df = pd.DataFrame({"title": ["Growth at T&lt;Tc and P&gt;Pc"]})
+
+    _preprocess_data(df, df.copy(), "title", "title", {"strip_tags": True})
+
+    assert df["title"].tolist() == ["Growth at T<Tc and P>Pc"]
+
+
+def test_every_pair_of_identical_titles_is_compared():
+    """Rows 1 and 2 are the duplicates; row 0 shares their title but not their year."""
+    df = pd.DataFrame({"title": ["Introduction"] * 3})
+
+    pairs = generate_candidate_pairs(df, df, REFERENCE, top_k=1, self_dedup=True)
+
+    assert [(a, b) for a, b, _ in pairs] == [(0, 1), (0, 2), (1, 2)]
+
+
+def test_a_very_large_cluster_is_audited_against_its_first_row(caplog):
+    df = pd.DataFrame({"title": ["Editorial"] * 60, "cited": range(60)})
+    links = [{"first_index": 0, "second_index": b, "merged": True, "bucket": "exact"} for b in range(1, 60)]
+
+    reconciled, conflicts, _ = reconcile_and_audit(df, df, [REFERENCE], links, column_distance, self_dedup=True)
+
+    assert len(reconciled) == 1
+    assert len(conflicts) == 59
+    assert "too loose" in caplog.text
+
+
+def test_pairs_file_has_ids_and_the_pairs_merged_through_a_third_row(tesci_project, captured_outputs):
+    columns = [merge_column("Title", "Title", above=90, cutoff=80, is_reference=True)]
+    tesci_project.write_config(_config(columns=columns))
+    titles = ["graph neural networks for citation", "graph neural networks for citations", "graph neural networks for citationss"]
+    table = tesci_project.add_csv("t.csv", [{"id": i, "Title": t} for i, t in zip("bac", titles)])
+
+    assert tesci_project.run("similarity", "merge", "-s", str(table)).exit_code == 0
+
+    pairs = captured_outputs["config-final-pairs.csv"]
+    assert set(zip(pairs["first_id"], pairs["second_id"])) == {("b", "a"), ("a", "c"), ("b", "c")}
+    assert pairs["merged"].all()
+    assert "transitive" in set(pairs["bucket"])
+
+
+def test_final_file_lists_a_potential_pair_once(tesci_project, captured_outputs):
+    tesci_project.write_config(_config())
+    rows = [("a", "graph neural networks", 2001), ("b", "graph neural networks", 2002), ("c", "wind turbine fatigue", 1970)]
+    table = tesci_project.add_csv("t.csv", [{"id": i, "Title": t, "Year": y} for i, t, y in rows])
+
+    assert tesci_project.run("similarity", "merge", "-s", str(table)).exit_code == 0
+
+    assert sorted(captured_outputs["config-final.xls"]["id"]) == ["a", "b", "c"]
+
+
+def test_training_respects_the_self_dedup_setting_and_one_id_column(tesci_project, tmp_path):
+    tesci_project.write_config(_config({"method": "fellegi_sunter", "top_k": 2}, self_dedup=True))
+    table = str(tesci_project.add_csv("table.csv", _table()))
+    queue, labels, model = (tmp_path / name for name in ("queue.csv", "labels.csv", "model.json"))
+    labels.write_text("first_id,second_id,label\nr5,r2,1\nr8,r2,1\nr0,r1,0\n" + "".join(
+        f"r{a},r{b},0\n" for a in range(9) for b in range(a) if not {a, b} <= {2, 5, 8} and (a, b) != (1, 0)
+    ), encoding="utf-8")
+
+    exported = tesci_project.run("similarity", "train", "-s", table, "-s", table, "--active-band", "50", "-o", str(queue))
+    trained = tesci_project.run("similarity", "train", "-s", table, "--labels", str(labels), "-o", str(model))
+
+    assert exported.exit_code == 0, exported.output
+    assert (pd.read_csv(queue)["first_index"] < pd.read_csv(queue)["second_index"]).all()
+    assert trained.exit_code == 0, trained.output

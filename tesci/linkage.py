@@ -25,6 +25,7 @@ rows is a candidate once, and linked rows are grouped into duplicate clusters.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from itertools import combinations
 import json
 import logging
 import math
@@ -37,6 +38,10 @@ import pandas as pd
 from rapidfuzz import fuzz, process, utils
 
 logger = logging.getLogger(__name__)
+
+# Groups of identical or merged rows larger than this are not compared pair by pair: the work
+# grows with the square of the group, and a title like "Editorial" can link thousands of rows.
+MAX_FULLY_COMPARED = 50
 
 DECISION_METHODS = ("threshold", "fellegi_sunter", "learned")
 
@@ -168,6 +173,22 @@ def generate_candidate_pairs(
             others = [(int(other), float(sc)) for _, sc, other in hits if int(other) != pos]
             for other, sc in others[:top_k]:
                 best_ref_score[(min(pos, other), max(pos, other))] = sc
+        # top_k keeps only some of several identical values, which could hide the true duplicate.
+        identical: dict[str, list[int]] = {}
+        for pos, value in processed.items():
+            if value:
+                identical.setdefault(value, []).append(pos)
+        for value, rows in identical.items():
+            if len(rows) > MAX_FULLY_COMPARED:
+                logger.warning(
+                    '%d rows share the reference value "%s"; only the nearest are compared. Add '
+                    "exact_blocking_columns or a higher top_k to compare more of them.",
+                    len(rows),
+                    value,
+                )
+                continue
+            for pair in combinations(sorted(rows), 2):
+                best_ref_score[pair] = 100.0
     elif first_choices and second_choices:
         for pos2, query2 in second_choices.items():
             hits = process.extract(

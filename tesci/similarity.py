@@ -1,5 +1,6 @@
 from enum import Enum
 import html
+from itertools import combinations
 import logging
 import math
 import re
@@ -9,6 +10,7 @@ from pathlib import Path
 from rapidfuzz import fuzz, process, utils
 
 from tesci.linkage import (
+    MAX_FULLY_COMPARED,
     LearnedModel,
     assign_one_to_one,
     assign_self_dedup_clusters,
@@ -107,15 +109,19 @@ def _strip_substring(df, col, text):
 
 
 def safe_replace(df, col, replace):
-    """Map whole values, and strip a key wherever it occurs if its replacement is empty.
+    """Map whole values, and strip a URL prefix such as ``{"https://doi.org/": ""}``.
 
-    A non-empty replacement never applies inside a longer value: with
-    ``{"Editorial": "Editorial Material"}``, a cell already reading "Editorial Material" would
-    otherwise become "Editorial Material Material".
+    Nothing else applies inside a longer value: ``{"Editorial": "Editorial Material"}`` would
+    turn an existing "Editorial Material" into "Editorial Material Material", and ``{"nan": ""}``
+    would eat into "nanotube". Use ``remove`` to delete text wherever it occurs.
     """
     if col in df.columns:
         df[col] = df[col].replace(replace)
-        safe_remove(df, col, [old for old, new in replace.items() if new == ""])
+        for old, new in replace.items():
+            if new == "" and "://" in str(old):
+                df[col] = df[col].map(
+                    lambda v: v if _is_blank(v) else str(v).strip().removeprefix(str(old)) or "nan"
+                )
 
 
 def safe_remove(df, col, remove):
@@ -295,12 +301,16 @@ def _preprocess_data(df1, df2, from_col, into_col, preprocess_config):
     remove = preprocess_config.get("remove", None)
     replace = preprocess_config.get("replace", None)
     truncate_after = preprocess_config.get("truncate_after", None)
+    # Once per column: stripping tags twice would take "T<Tc", unescaped the first time, for a tag.
+    names = dict.fromkeys((into_col, from_col))
     if preprocess_config.get("strip_tags"):
-        for df, col in ((df1, into_col), (df2, from_col), (df1, from_col), (df2, into_col)):
-            safe_strip_tags(df, col)
+        for df in (df1, df2):
+            for col in names:
+                safe_strip_tags(df, col)
     if remove is not None:
-        for df, col in ((df1, into_col), (df2, from_col), (df1, from_col), (df2, into_col)):
-            safe_remove(df, col, remove)
+        for df in (df1, df2):
+            for col in names:
+                safe_remove(df, col, remove)
     if replace is not None:
         for df, col in ((df1, into_col), (df2, from_col), (df1, from_col), (df2, into_col)):
             safe_replace(df, col, replace)
@@ -333,6 +343,21 @@ def _self_dedup_configured(merge_section: dict) -> bool:
     )
 
 
+def _is_self_dedup(sources: list, merge_section: dict) -> bool:
+    """Whether to compare one source with itself, rejecting two different ones."""
+    if len(sources) != 1 and not _self_dedup_configured(merge_section):
+        return False
+    if len({Path(src).resolve() for src in sources}) > 1:
+        raise ValueError("self_dedup compares a source with itself. Provide exactly one source.")
+    return True
+
+
+def _record_id_columns(id_columns: dict, self_dedup: bool) -> tuple[str | None, str | None]:
+    first = (id_columns.get("first") or "").lower() or None
+    second = (id_columns.get("second") or "").lower() or None
+    return (first or second, first or second) if self_dedup else (first, second)
+
+
 def _validate_self_dedup_columns(columns: list[dict], decision_cfg: dict | None) -> None:
     pairs = [pair for column in columns for pair in _column_pairs(column)]
     pairs += [
@@ -356,12 +381,8 @@ def merge(sources: list[Path] | None, dest: Path | None):
         return
 
     sources = list(sources)
-    self_dedup = len(sources) == 1 or _self_dedup_configured(
-        config.content["join"]["similarity_config"]["merge"]
-    )
+    self_dedup = _is_self_dedup(sources, config.content["join"]["similarity_config"]["merge"])
     if self_dedup:
-        if len({Path(src).resolve() for src in sources}) > 1:
-            raise ValueError("self_dedup compares a source with itself. Provide exactly one source.")
         if config.content["join"].get("multi_stage", False) or _has_stage_config(config):
             raise ValueError("A single source cannot be merged in stages. Remove multi_stage and the stage_ prefixes.")
         sources = [sources[0], sources[0]]
@@ -539,6 +560,7 @@ def train_model_or_active_band(
             "config, with its columns directly under merge."
         )
     merge_cfg = cfg.content["join"]["similarity_config"]["merge"]
+    self_dedup = self_dedup or _is_self_dedup([first_src, second_src], merge_cfg)
     columns = [dict(c, similarity=dict(c["similarity"])) for c in merge_cfg["columns"]]
     validate_scorers(columns)
     if self_dedup:
@@ -576,8 +598,7 @@ def train_model_or_active_band(
     )
 
     id_columns = merge_cfg.get("id_columns", {})
-    first_id_col = (id_columns.get("first") or "").lower() or None
-    second_id_col = (id_columns.get("second") or "").lower() or None
+    first_id_col, second_id_col = _record_id_columns(id_columns, self_dedup)
 
     if active_band_size is not None:
         fs_model = fit_fellegi_sunter_em(X_disc, n_levels)
@@ -622,6 +643,25 @@ def train_model_or_active_band(
         "n_features": len(feature_names),
         "path": str(out_path),
     }
+
+
+def _undecided_cluster_pairs(
+    n_rows: int, candidates: list[tuple[int, int, float]], states: list[MergeState]
+) -> list[tuple[int, int]]:
+    """Pairs merged through a third row without having been candidates themselves."""
+    merged = (MergeState.EXACT, MergeState.SUGGESTED)
+    decided = {(p1, p2) for p1, p2, _ in candidates}
+    links = [(p1, p2) for (p1, p2, _), state in zip(candidates, states) if state in merged]
+    members: dict[int, list[int]] = {}
+    for pos, root in enumerate(cluster_labels(n_rows, links)):
+        members.setdefault(int(root), []).append(pos)
+    return [
+        pair
+        for rows in members.values()
+        if len(rows) <= MAX_FULLY_COMPARED
+        for pair in combinations(rows, 2)
+        if pair not in decided
+    ]
 
 
 def _self_dedup_buckets(
@@ -740,8 +780,7 @@ def _merge_two_sources(first_src: Path, second_src: Path, config: Config, stage:
     # side's row, so without this the pairing the matcher chose is unrecoverable
     # from its output -- and pairing is what an evaluation has to score.
     pair_decisions: list[dict] = []
-    first_id_col = (id_columns.get("first") or "").lower() or None
-    second_id_col = (id_columns.get("second") or "").lower() or None
+    first_id_col, second_id_col = _record_id_columns(id_columns, self_dedup)
 
     def _record_pair(
         first_pos: int,
@@ -873,6 +912,17 @@ def _merge_two_sources(first_src: Path, second_src: Path, config: Config, stage:
             _record_pair(p1, p2, state, ref_sc, match_prob=prob, entropy=float(ents[idx]))
 
         if self_dedup:
+            for p1, p2 in _undecided_cluster_pairs(len(df1), candidates, pair_states):
+                pair_decisions.append(
+                    {
+                        "bucket": "transitive",
+                        "merged": True,
+                        "first_index": p1,
+                        "second_index": p2,
+                        "first_id": df1.iloc[p1].get(first_id_col) if first_id_col else None,
+                        "second_id": df2.iloc[p2].get(second_id_col) if second_id_col else None,
+                    }
+                )
             buckets = _self_dedup_buckets(len(df1), candidates, pair_states)
             exact_matches, suggested_matches, potential_matches, no_matches = (
                 [(df1.iloc[pos], None) for pos in buckets[state]] for state in MergeState
@@ -1064,7 +1114,8 @@ def _merge_two_sources(first_src: Path, second_src: Path, config: Config, stage:
     suggested_matches_df = pd.DataFrame(suggested_matches_series)
     potential_matches_df = pd.DataFrame(potential_matches_series)
     no_matches_df = pd.DataFrame(no_matches_series)
-    no_matches_df = pd.concat([no_matches_df, potential_matches_df])
+    if not self_dedup:
+        no_matches_df = pd.concat([no_matches_df, potential_matches_df])
     final_df = pd.concat(
         [exact_matches_df, suggested_matches_df, potential_matches_df, no_matches_df]
     )
