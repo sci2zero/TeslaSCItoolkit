@@ -113,6 +113,15 @@ def test_conflicts_are_grouped_into_one_card_per_pair_with_a_map(merged):
     assert items[1]["map"] is None
 
 
+def test_half_a_position_is_never_joined_with_half_of_another():
+    first = pd.DataFrame({"title": ["A"], "latitude": [40.0], "longitude": [None]})
+    second = pd.DataFrame({"name": ["A"], "lat": [1.5], "long": [60.0]})
+    reconciled, items, sources = _merge(first, second, [TITLE, GEO], [_pair(0, 0)])
+    assert reconciled[["latitude", "longitude"]].values.tolist() == [["1.5", "60.0"]]
+    table, _ = apply_review_decisions(reconciled, items, {"0-0": {"action": "keep_first"}}, sources)
+    assert table[["latitude", "longitude"]].values.tolist() == [["40.0", ""]]
+
+
 def test_every_action_changes_the_table_as_described(merged):
     before = read_table(merged["reconciled"])
     decisions = {
@@ -362,8 +371,68 @@ def test_a_large_cluster_can_be_cut():
     members = [(0, k) for k in range(3000)]
     apart = {frozenset((members[0], members[7]))}
     groups = review._split([members], apart, {}, Counter({frozenset((members[0], members[9])): 1}))
-    assert sorted(map(len, groups)) == [2, 2998]
-    assert [members[7], members[9]] in groups
+    assert sorted(map(len, groups)) == [1, 2999]
+    assert [members[7]] in groups
+
+
+def test_a_shared_longitude_does_not_pair_an_unrelated_column():
+    first = pd.DataFrame({"title": ["A", "B"], "samples": [3, 8], "coord_y": [10.0, 40.0], "coord_x": [20.0, 30.0]})
+    second = pd.DataFrame({"name": ["A", "B"], "samples": [3, 9], "coord_y": [50.0, 60.0], "coord_x": [20.0, 70.0]})
+    geo = {"into_": "coord_y", "from_": "coord_y", "similarity": {"scorer": "geo", "within": 5, "longitude": {"into_": "coord_x", "from_": "coord_x"}}}
+    _, items, _ = _merge(first, second, [TITLE, geo], [_pair(0, 0), _pair(1, 1)])
+    assert items[0]["coordinates"] == [["coord_y", "coord_x"]]
+    _, items, _ = _merge(first[:1], second[:1], [TITLE, geo], [_pair(0, 0)])
+    assert items[0]["coordinates"] == []
+
+
+@pytest.mark.parametrize("union_columns", [True, False])
+def test_a_column_renamed_onto_a_taken_name_is_told_apart(union_columns):
+    first = pd.DataFrame({"title": ["A"], "cra": [10], "site": ["x"]})
+    second = pd.DataFrame({"name": ["A"], "age": [10], "cra": [777], "site": ["y"]})
+    age = {"into_": "cra", "from_": "age", "similarity": {"scorer": "numeric", "within": 0}}
+    reconciled, items, sources = _merge(
+        first, second, [TITLE, age], [_pair(0, 0)], reconcile_cfg={"union_columns": union_columns}
+    )
+    table, _ = apply_review_decisions(reconciled, items, {"0-0": {"action": "keep_both"}}, sources)
+    assert table["cra"].tolist() == ["10", "10"]
+
+
+@pytest.mark.parametrize(
+    "decisions, year",
+    [
+        ({"1-2": {"action": "keep_first"}}, "1"),
+        (
+            {
+                "0-1": {"action": "custom", "fields": {"year": {"choice": "custom", "value": "1999"}}},
+                "0-2": {"action": "keep_second"},
+            },
+            "1999",
+        ),
+    ],
+)
+def test_a_value_the_decisions_do_not_settle_is_counted(decisions, year):
+    table = pd.DataFrame({"title": ["T"] * 3, "year": [1, 2, 3]})
+    pairs = [_pair(0, 1), _pair(0, 2)]
+    reconciled, items, sources = _merge(table, table, [{**TITLE, "from_": "title"}], pairs, [table], self_dedup=True)
+    result, summary = apply_review_decisions(reconciled, items, decisions, sources)
+    assert (result["year"].tolist(), summary["contradictions"]) == ([year], 1)
+
+
+def test_a_partial_save_does_not_revive_a_stale_decision(merged):
+    old = {"action": "keep_second", "comment": "about another pair", "fingerprint": "old"}
+    merged["decisions"].write_text(json.dumps({"0-0": old}), encoding="utf-8")
+    saved = _session(merged).save_decisions({"0-0": {"comment": "new"}})["0-0"]
+    assert (saved.get("action"), saved["comment"]) == (None, "new")
+
+
+def test_an_excel_merge_output_can_be_reviewed(merged, tmp_path):
+    book = tmp_path / "reconciled.xlsx"
+    pd.read_csv(merged["reconciled"]).to_excel(book, index=False, engine="openpyxl")
+    merged["decisions"].write_text('{"1-1": {"action": "keep_second"}}', encoding="utf-8")
+    result = _review(merged, "--reconciled", str(book), "--apply-only")
+    assert result.exit_code == 0, result.output
+    assert _row(read_table(tmp_path / "reconciled-reviewed.csv"), "id", "A2")["cra"] == "3975"
+    assert "must be a .csv" in _review(merged, "--reconciled", str(book), "-o", str(tmp_path / "x.xlsx")).output
 
 
 def test_columns_that_may_be_renamed_are_not_offered_without_the_reconciled_table():

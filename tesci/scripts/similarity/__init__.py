@@ -167,6 +167,8 @@ def review(conflicts, src, reconciled, annotations, decisions, out, port, no_bro
         inputs = [conflicts, reconciled, decisions, *src, *([annotations] if annotations else [])]
         if out.resolve() in {path.resolve() for path in inputs}:
             raise click.UsageError(f"--out would overwrite {out}, which this review reads.")
+        if out.suffix.lower() != ".csv":
+            raise click.UsageError("--out must be a .csv file.")
     try:
         session = review_tool.ReviewSession(conflicts, decisions, src, reconciled, annotations, out)
         if apply_only:

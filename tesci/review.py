@@ -105,6 +105,8 @@ def _coordinate_pairs(columns: Iterable[str]) -> list[tuple[str, str]]:
 
 def read_table(path: Path) -> pd.DataFrame:
     """Read a file written by ``merge`` as text, so that untouched cells are written back as is."""
+    if path.suffix.lower() in (".xlsx", ".xls"):
+        return pd.read_excel(path, dtype=str, keep_default_na=False)
     return pd.read_csv(path, dtype=str, keep_default_na=False)
 
 
@@ -266,24 +268,29 @@ class _Records:
             both = [(a, b) for a, b in both if a and b]
             return bool(both) and all(_same(a, b) or _as_float(a) is None for a, b in both)
 
+        def place(c: str, targets: list[str], only: bool = False) -> None:
+            taken = set(names.values())
+            free = [n for n in targets if n not in taken]
+            if free and (len(free) == 1 or not only):
+                names[c] = free[0]
+
         by_name = {c: [n for n in (f"{c}{SECOND_SUFFIX}", c) if n in self.columns] for c in second}
+        # A shared name is weak evidence, since the column may have been renamed to make room for
+        # another one, so names that the values confirm go first.
         for c in second:
             if c not in names:
-                found = [n for n in by_name[c] if possible(c, n)]
-                if found:
-                    names[c] = found[0]
+                place(c, [n for n in by_name[c] if possible(c, n) and (n not in first or supported(c, n))])
         for c in second:
             if c not in names:
-                free = [n for n in self.columns if n not in names.values() and possible(c, n)]
-                found = [n for n in free if supported(c, n)]
-                if len(found) == 1:
-                    names[c] = found[0]
+                free = set(self.columns) - set(names.values())
+                place(c, [n for n in self.columns if n in free and possible(c, n) and supported(c, n)], only=True)
+        for c in second:
+            if c not in names:
+                place(c, [n for n in by_name[c] if possible(c, n)])
         for c in second:
             # Record ids share a name and always differ, and merge does not report them.
             if c not in names:
-                found = [n for n in by_name[c] if n not in names.values() and copied(c, n)]
-                if found:
-                    names[c] = found[0]
+                place(c, [n for n in by_name[c] if copied(c, n)])
         for c in second:
             if c not in names:
                 for n in self.columns:
@@ -334,18 +341,37 @@ def _map_points(first: tuple, second: tuple) -> dict | None:
     return {"first": points[0], "second": points[1], "km": round(haversine_km(*points[0], *points[1]), 2)}
 
 
-def _partner_of_geo_conflict(row: dict, pair: tuple[Record, Record], records: _Records, columns: list[str]) -> str | None:
-    """The longitude column of a geo conflict: the one that gives the distance it reports."""
-    lat = [_as_float(row["first_value"]), _as_float(row["second_value"])]
-    distance = _as_float(row["similarity_or_distance"])
-    if None in lat or distance is None:
-        return None
+def _find_longitude(latitude: str, grouped: dict, records: _Records, columns: list[str]) -> str | None:
+    """The column that gives the distance every geo conflict on ``latitude`` reports, if only one does."""
+    points = []
+    for (first, second), rows in grouped.items():
+        for row in rows:
+            if row["into_column"] == latitude and row["conflict_type"] == "geo_conflict":
+                lat = [_as_float(row["first_value"]), _as_float(row["second_value"])]
+                distance = _as_float(row["similarity_or_distance"])
+                if None not in lat and distance is not None:
+                    points.append(((records.record(0, first), records.record(1, second)), lat, distance))
+
+    fits, telling = [], []
     for column in columns:
-        lon = [_as_float(records.cell(record, column)) for record in pair]
-        if column != row["into_column"] and None not in lon and max(map(abs, lon)) <= 360:
-            if abs(haversine_km(lat[0], lon[0], lat[1], lon[1]) - distance) < 0.001:
-                return column
-    return None
+        if column == latitude:
+            continue
+        known = differ = 0
+        for pair, lat, distance in points:
+            lon = [_as_float(records.cell(record, column)) for record in pair]
+            if None in lon:
+                continue
+            if max(map(abs, lon)) > 360 or abs(haversine_km(lat[0], lon[0], lat[1], lon[1]) - distance) > 0.001:
+                break
+            known += 1
+            differ += lon[0] != lon[1]
+        else:
+            if known:
+                fits.append(column)
+            if differ:
+                telling.append(column)
+    # Any column whose values agree gives the same distance when the two longitudes are equal.
+    return telling[0] if len(telling) == 1 else fits[0] if len(fits) == 1 else None
 
 
 def build_review_items(
@@ -380,15 +406,13 @@ def build_review_items(
         named = [name for names in records._names for name in names.values()]
         columns = list(dict.fromkeys(named + [row["into_column"] for row in rows]))
     coordinates = _coordinate_pairs(columns)
-    for pair, found in grouped.items():
-        named = {c for c, _ in coordinates}
-        for row in found:
-            if row["conflict_type"] == "geo_conflict" and row["into_column"] not in named:
-                candidates = list(dict.fromkeys([r["into_column"] for r in found] + columns))
-                ends = records.record(0, pair[0]), records.record(1, pair[1])
-                partner = _partner_of_geo_conflict(row, ends, records, candidates)
-                if partner:
-                    coordinates.append((row["into_column"], partner))
+    named = {c for c, _ in coordinates}
+    for latitude in dict.fromkeys(row["into_column"] for row in rows if row["conflict_type"] == "geo_conflict"):
+        if latitude not in named:
+            candidates = list(dict.fromkeys(columns + [row["into_column"] for row in rows]))
+            longitude = _find_longitude(latitude, grouped, records, candidates)
+            if longitude:
+                coordinates.append((latitude, longitude))
 
     items = []
     for (first_index, second_index), found in grouped.items():
@@ -425,7 +449,7 @@ def build_review_items(
             for row in found
         ]
         ids = [head["first_id"], head["second_id"]]
-        fingerprint = _digest([ids, [[f["column"], _key(f["first"]), _key(f["second"])] for f in fields]])
+        fingerprint = _digest([[_key(i) for i in ids], [[f["column"], _key(f["first"]), _key(f["second"])] for f in fields]])
         rows_now = [] if all(ids) or not records.rows else [records.rows[records.row_of[r]] for r in (first, second)]
         conflicting = {f["column"]: f for f in fields}
 
@@ -442,7 +466,7 @@ def build_review_items(
                     c: tuple(merged_row.get(c) if v is None else v for v in pair) for c, pair in halves.items()
                 }
             for c in {lat, lon} - involved:
-                if None not in halves[c]:
+                if halves[c] != (None, None):
                     fields.append(
                         {
                             "column": c,
@@ -534,14 +558,18 @@ def _split(rows: list[list[Record]], apart: set, together: dict, disagreements: 
     for one, other in map(tuple, apart):
         enemies.setdefault(one, set()).add(other)
         enemies.setdefault(other, set()).add(one)
-    within: list[frozenset] = []
+    distance: dict[frozenset, float] = {}
     for members in rows:
         if len(members) <= MAX_FULLY_COMPARED:
-            within += map(frozenset, combinations(members, 2))
-        else:
-            anchors = [r for r in members if r in enemies] or members[:1]
-            within += [frozenset((a, r)) for a in anchors for r in members if r != a]
-    links = list(together) + sorted(within, key=lambda p: disagreements[p])
+            distance.update((pair, disagreements[pair]) for pair in map(frozenset, combinations(members, 2)))
+            continue
+        # merge compares the records of a group this large with its first one only.
+        compared = min(members)
+        for anchor in dict.fromkeys([compared, *(r for r in members if r in enemies)]):
+            for pair in (frozenset((anchor, r)) for r in members if r != anchor):
+                unknown = compared not in pair and pair not in disagreements
+                distance.setdefault(pair, float("inf") if unknown else disagreements[pair])
+    links = list(together) + sorted(distance, key=distance.get)
     group = {record: [record] for members in rows for record in members}
     for link in links:
         if not link <= group.keys():
@@ -557,7 +585,10 @@ def _split(rows: list[list[Record]], apart: set, together: dict, disagreements: 
 
 
 class _Votes:
-    """Collects the values reviewers preferred for one output row and settles each column."""
+    """Collects the values reviewers preferred for one output row and settles each column.
+
+    A value from a record nobody compared with the winner stays, and counts as a contradiction.
+    """
 
     def __init__(self) -> None:
         self.custom: dict[str, str] = {}
@@ -581,8 +612,15 @@ class _Votes:
             unbeaten = {k: v for k, v in self.won[columns].items() if k not in self.lost.get(columns, ())}
             if len(unbeaten) != 1:
                 self.contradictions.update(columns)
-            if unbeaten and current not in unbeaten:
+            if current in unbeaten or not unbeaten:
+                pass
+            elif current in self.lost.get(columns, ()):
                 row.update(zip(columns, next(iter(unbeaten.values()))))
+            else:
+                self.contradictions.update(columns)
+            for n, column in enumerate(columns):
+                if any(_key(self.custom.get(column, value[n])) != _key(value[n]) for value in unbeaten.values()):
+                    self.contradictions.add(column)
         row.update(self.custom)
 
 
@@ -600,26 +638,29 @@ def _collect_votes(
     choices = {c: {"choice": default} for c in fields} if default else {}
     choices.update(overrides)
 
-    def values(column: str) -> tuple[str, str] | None:
-        found = (
-            (fields[column]["first"], fields[column]["second"])
-            if column in fields
-            else tuple(records.cell(record, column) for record in pair)
-        )
-        return None if None in found else tuple(records.styled(column, v) for v in found)
+    def value(column: str, choice: str) -> str | None:
+        found = fields[column][choice] if column in fields else records.cell(pair[choice == "second"], column)
+        return None if found is None else records.styled(column, found)
 
     def prefer(columns: tuple[str, ...], choice: str) -> None:
-        known = [values(c) for c in columns]
-        if None in known:
+        other = "second" if choice == "first" else "first"
+        winner = tuple(value(c, choice) for c in columns)
+        if None in winner:
             raise ValueError(f"Decision {item['id']} picks a value of {', '.join(columns)} that needs --src to look up.")
-        first, second = zip(*known)
-        votes.prefer(columns, *((first, second) if choice == "first" else (second, first)))
+        # A value that cannot be told apart is the one in the row the losing record is in.
+        row = records.rows[records.row_of[pair[other == "second"]]]
+        votes.prefer(columns, winner, tuple(row[c] if value(c, other) is None else value(c, other) for c in columns))
 
     for lat, lon in coordinates:
         for column, partner in ((lat, lon), (lon, lat)):
-            follows = column in overrides and partner not in overrides and values(partner) is not None
-            if follows and overrides[column]["choice"] != "custom":
-                choices[partner] = overrides[column]
+            choice = choices.get(column, {}).get("choice", "custom")
+            if choice == "custom" or partner in overrides:
+                continue
+            if value(partner, choice) is None:
+                choices.pop(partner, None)
+                records.incomplete.add(partner)
+            elif column in overrides or partner not in choices:
+                choices[partner] = choices[column]
         kinds = {choices[c]["choice"] for c in (lat, lon) if c in choices}
         if lat in choices and lon in choices and len(kinds) == 1 and "custom" not in kinds:
             prefer((lat, lon), kinds.pop())
@@ -651,8 +692,9 @@ def apply_review_decisions(
         first, second = records.pair(item)
         records.ids.update({first: item["first_id"], second: item["second_id"]})
         for f in item["fields"]:
-            records.known[first, f["column"]] = f["first"]
-            records.known[second, f["column"]] = f["second"]
+            for record, side in ((first, "first"), (second, "second")):
+                if f[side] is not None:
+                    records.known[record, f["column"]] = f[side]
         mapping.update({f["from_column"]: f["column"] for f in item["fields"] if f["from_column"]})
     records.name_source_columns(mapping)
     coordinates = [tuple(pair) for pair in items[0]["coordinates"]] if items else []
@@ -689,14 +731,19 @@ def apply_review_decisions(
     for n, label in enumerate(labels):
         components.setdefault(int(label), []).append(n)
 
+    cut = {
+        int(labels[records.row_of[one]])
+        for one, other in map(tuple, apart)
+        if labels[records.row_of[one]] == labels[records.row_of[other]]
+    }
+
     group_of: dict[Record, int] = {}
     groups: list[tuple[list[int], list[Record]]] = []
-    for origins in components.values():
+    for label, origins in components.items():
         origins = sorted(origins, key=lambda n: (losses[n], n))
         members = [record for n in origins for record in records.members[n]]
         rows_here = [records.members[n] for n in origins]
-        cut = any(pair <= set(members) for pair in apart) if len(members) > 1 else False
-        for group in _split(rows_here, apart, together, disagreements) if cut else [members]:
+        for group in _split(rows_here, apart, together, disagreements) if label in cut else [members]:
             group_of.update(dict.fromkeys(group, len(groups)))
             groups.append((origins, group))
 
@@ -761,12 +808,11 @@ def apply_review_decisions(
         rows.append(row)
 
     columns = list(dict.fromkeys([*reconciled.columns, "_tesci_review_status", "_tesci_review_comment"]))
-    before = [set(m) for m in records.members]
     summary = {
         "rows": len(rows),
         "decisions": dict(sorted(Counter(d["action"] for _, d in decided if d.get("action")).items())),
         "not_reviewed": len(items) - sum(1 for _, d in decided if d.get("action")),
-        "rows_joined": sum(1 for origins, group in groups if not any(set(group) <= m for m in before)),
+        "rows_joined": sum(len({records.row_of[r] for r in group}) > 1 for _, group in groups),
         "rows_split": sum(len({group_of[r] for r in m}) > 1 for m in records.members),
         "contradictions": contradictions,
         "stale_decisions": stale,
@@ -874,7 +920,9 @@ class ReviewSession:
                 validate_decision(change)
                 if _is_stale(self._by_id[pair], change):
                     raise ValueError("this page shows an earlier merge. Reload it.")
-                entry = {**decisions.get(pair, {})}
+                entry = dict(decisions.get(pair) or {})
+                if _is_stale(self._by_id[pair], entry):
+                    entry = {}
                 entry.update({k: change[k] for k in ("action", "fields", "comment") if k in change})
                 if not any(entry.get(k) for k in ("action", "fields", "comment")):
                     decisions.pop(pair, None)

@@ -87,7 +87,7 @@ function marked(a,b){if(a==null)return '<span class="muted">not known without --
  const other=new Set(String(b??'').toLowerCase().split(/\s+/));if(!String(a).toLowerCase().split(/\s+/).some(w=>other.has(w)))return esc(a);return String(a).split(/(\s+)/).map(w=>w.trim()&&!other.has(w.toLowerCase())?`<mark>${esc(w)}</mark>`:esc(w)).join('')}
 const base=(i,d)=>({keep_first:'first',keep_second:'second',custom:i.joined?undefined:'first'}[d.action]);
 function choice(i,d,f){const own=d.fields?.[f.column];if(own)return own.choice;const pair=i.pairs[f.column];
- const from=pair&&f.first!=null&&f.second!=null&&d.fields?.[pair];if(from&&from.choice!=='custom')return from.choice;return i.fields.includes(f)?base(i,d):undefined}
+ const from=pair&&d.fields?.[pair];if(from&&from.choice!=='custom'&&f[from.choice]!=null)return from.choice;return i.fields.includes(f)?base(i,d):undefined}
 function rowsHtml(i,d,list){return list.map(f=>{const c=['keep_both','unsure'].includes(d.action)?'':choice(i,d,f),own=d.fields?.[f.column],
  side=(s,o)=>`<td><button data-col="${esc(f.column)}" data-c="${s}" class="${c===s?'pick':''}" ${f[s]==null?'disabled':''}>${i.fields.includes(f)?marked(f[s],f[o]):f[s]==null?marked(null):esc(f[s])||'<span class="muted">(blank)</span>'}</button></td>`;
  return `<tr><td><b>${esc(f.column)}</b><div class="muted">${f.conflict_type?esc(words(f.conflict_type)):i.fields.includes(f)?'goes with its pair':''}${f.conflict_type==='geo_conflict'?' · '+esc(f.similarity_or_distance)+' km':''}</div></td>${side('first','second')}${side('second','first')}
@@ -140,7 +140,7 @@ $('#bulk').onclick=async()=>{const a=$('#bulkto').value,to=i=>a==='suggested'?(L
  const hit=view.filter(to);if(!hit.length)return toast('None of the shown pairs has a suggestion to accept.');
  const over=hit.filter(i=>status(i)!=='todo').length,join=hit.filter(i=>!i.joined&&['keep_first','keep_second'].includes(to(i))).length,split=hit.filter(i=>i.joined&&to(i)==='keep_both').length;
  if(!confirm(`Decide ${hit.length} pair${hit.length>1?'s':''}?`+(over?`\n${over} already decided will be replaced.`:'')+(join?`\n${join} will be joined into one row.`:'')+(split?`\n${split} will be split into two rows.`:'')+'\nComments are kept.'))return;
- await flush();await send(Object.fromEntries(hit.map(i=>[i.id,{action:to(i),fields:{},fingerprint:i.fingerprint,records:i.records}])));filter();show(cur)};
+ await flush();if(Object.keys(pending).length)return toast('Nothing applied: an earlier decision is not saved yet.',8000);await send(Object.fromEntries(hit.map(i=>[i.id,{action:to(i),fields:{},fingerprint:i.fingerprint,records:i.records}])));filter();show(cur)};
 $('#export').onclick=async()=>{await flush();if(Object.keys(pending).length)return toast('Not exported: some decisions are not saved yet.',8000);try{const r=await call('/api/export',{});toast(`Wrote ${r.out}: ${r.rows} rows, ${r.not_reviewed} pairs not reviewed`+(r.contradictions?`, ${r.contradictions} contradictory decisions`:'')+(r.columns_not_restored.length?`. On split rows, ${r.columns_not_restored.join(', ')} may hold the other record's value${META.hasSources?'':'; pass --src to restore them'}`:''),9000)}catch(e){toast('Export failed: '+e.message,9000)}};
 addEventListener('pagehide',flush);addEventListener('beforeunload',e=>{flush();if(failing||busy)e.preventDefault()});
 addEventListener('keydown',e=>{if(e.ctrlKey||e.metaKey||e.altKey)return;if(['TEXTAREA','INPUT','SELECT'].includes(document.activeElement.tagName)){if(e.key==='Escape')document.activeElement.blur();return}
