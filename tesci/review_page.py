@@ -53,11 +53,11 @@ textarea{width:100%;min-height:70px}
 <script>
 const META=__META__,LABEL={keep_first:'Keep first',keep_second:'Keep second',keep_both:'Keep both',custom:'Custom',unsure:'Unsure'};
 const TONE={keep_first:'good',keep_second:'good',keep_both:'good',custom:'good',unsure:'warn'},BAR={keep_first:'#1d7a4a',keep_second:'#3f9d6c',custom:'#69bd90',keep_both:'#4d7fc0',unsure:'#c98a2b'};
-let items=[],byId={},dec={},view=[],cur=0,map=null,pending={},rev={},failing=false,busy=0,timer=null,queue=Promise.resolve();
+let items=[],byId={},dec={},view=[],cur=0,map=null,pending={},rev={},prior={},failing=false,busy=0,timer=null,queue=Promise.resolve();
 const $=s=>document.querySelector(s),$$=s=>[...document.querySelectorAll(s)];
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>'&#'+c.charCodeAt(0)+';');
 const words=s=>s.replace(/_/g,' ');
-const live=i=>{const d=dec[i.id];return d&&['fingerprint','records'].every(k=>!d[k]||!i[k]||d[k]===i[k])?d:null};
+const live=i=>dec[i.id]?.stale?null:dec[i.id];
 const status=i=>live(i)?.action||'todo';
 const name=i=>[i.first_id,i.second_id].map(v=>v||'').join('')?`${i.first_id||'row '+(i.first_index+1)} / ${i.second_id||'row '+(i.second_index+1)}`:`Rows ${i.first_index+1} and ${i.second_index+1}`;
 const chip=i=>{const s=status(i);return `<span class="chip ${TONE[s]||'none'}">${s==='todo'?'To do':LABEL[s]}</span>`};
@@ -127,8 +127,8 @@ function draw(){const i=view[cur],d=live(i)||{},stale=dec[i.id]&&!live(i),a=i.an
  $$('td button').forEach(b=>b.onclick=()=>pick(i,b.dataset.col,{choice:b.dataset.c}));
  $$('td input').forEach(e=>e.oninput=()=>pick(i,e.dataset.col,e.value.trim()?{choice:'custom',value:e.value.trim()}:null,e));
  $('#cm').oninput=e=>edit(i,{comment:e.target.value})}
-function pick(i,col,value,input){const d=live(i)||{},fields={...d.fields};value?fields[col]=value:delete fields[col];
- const action=['keep_first','keep_second'].includes(d.action)?d.action:Object.keys(fields).length?'custom':'';edit(i,{action,fields},!input);
+function pick(i,col,value,input){const d=live(i)||{},fields={...d.fields};if(!Object.keys(fields).length)prior[i.id]=d.action||'';value?fields[col]=value:delete fields[col];
+ const action=['keep_first','keep_second'].includes(d.action)?d.action:Object.keys(fields).length?'custom':prior[i.id]||'';edit(i,{action,fields},!input);
  if(!input)return draw();input.classList.toggle('pick',!!value);input.closest('tr').querySelectorAll('button').forEach(b=>b.classList.remove('pick'));
  $$('[data-a]').forEach(b=>b.classList.toggle('on',b.dataset.a===action));$('#fx').textContent=action?effect(i,action):'';$('#clear').disabled=false}
 function decide(a){const i=view[cur];if(!i)return;edit(i,a==='custom'?{action:a}:{action:a,fields:{}},true);if(a==='custom'){draw();$('td input')?.focus();return}

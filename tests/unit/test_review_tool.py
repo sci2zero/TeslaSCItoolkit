@@ -452,18 +452,64 @@ def test_a_page_from_an_earlier_merge_cannot_save(merged):
     assert session.save_decisions({"0-0": {"action": "", **current}}) == {"0-0": None}
 
 
-def test_long_whole_numbers_survive_a_rounded_conflicts_file(tmp_path):
+def test_long_whole_numbers_are_kept_exactly(tmp_path):
     first = pd.DataFrame({"title": ["One"], "code": [12345678901234567], "size": [1.5]})
     second = pd.DataFrame({"name": ["One"], "code": [12345678901234999], "size": [1.7]})
     reconciled, conflicts, _ = reconcile_and_audit(first, second, [TITLE], [_pair(0, 0)], column_distance)
     for name, table in {"first": first, "second": second, "r": reconciled, "c": conflicts}.items():
         table.to_csv(tmp_path / f"{name}.csv", index=False)
     conflicts, reconciled = read_table(tmp_path / "c.csv"), read_table(tmp_path / "r.csv")
-    assert "e+16" in conflicts["first_value"].iat[0]
+    assert conflicts["first_value"].iat[0] == "12345678901234567"
     sources = load_sources([tmp_path / "first.csv", tmp_path / "second.csv"], conflicts, reconciled)
     items = build_review_items(conflicts, reconciled, sources)
     table, _ = apply_review_decisions(reconciled, items, {"0-0": {"action": "keep_second"}}, sources)
     assert table["code"].tolist() == ["12345678901234999"]
+
+
+def test_a_position_merged_field_by_field_is_replaced_as_a_whole():
+    first = pd.DataFrame({"title": ["A"], "latitude": [40.0], "longitude": [None]})
+    second = pd.DataFrame({"title": ["A"], "latitude": [41.0], "longitude": [12.0]})
+    reconciled, items, sources = _merge(first, second, [{**TITLE, "from_": "title"}], [_pair(0, 0)])
+    assert reconciled[["latitude", "longitude"]].values.tolist() == [["40.0", "12.0"]]
+    table, summary = apply_review_decisions(reconciled, items, {"0-0": {"action": "keep_second"}}, sources)
+    assert table[["latitude", "longitude"]].values.tolist() == [["41.0", "12.0"]]
+    assert summary["contradictions"] == 0
+
+
+@pytest.mark.parametrize("change", [{"note": "corrected"}, "dropped"])
+def test_a_pick_is_stale_once_the_picked_value_changed(merged, change):
+    pick = {"action": "custom", "fields": {"note": {"choice": "second"}}}
+    saved = _session(merged).save_decisions({"0-0": pick})
+    assert saved["0-0"]["fields"]["note"] == {"choice": "second", "value": "from second"}
+
+    for name in ("second", "reconciled"):
+        table = read_table(merged[name])
+        if change == "dropped":
+            table = table.drop(columns="note")
+        else:
+            table["note"] = table["note"].replace("from second", "corrected")
+        table.to_csv(merged[name], index=False)
+    if change == "dropped":
+        table = read_table(merged["first"]).drop(columns="note")
+        table.to_csv(merged["first"], index=False)
+    session = _session(merged)
+    assert session.decisions_for_page()["0-0"]["stale"]
+    assert session.export()["stale_decisions"] == 1
+
+
+def test_times_with_fractions_match_their_source(tmp_path):
+    day = lambda *times: pd.to_datetime([f"2015-01-01 {t}" for t in times], format="ISO8601")  # noqa: E731
+    first = pd.DataFrame({"title": ["One", "Two"], "at": day("12:30:00.500", "12:00:00")})
+    second = pd.DataFrame({"title": ["One", "Two"], "at": day("12:31:00.250", "12:01:00")})
+    reconciled, conflicts, _ = reconcile_and_audit(
+        first, second, [{**TITLE, "from_": "title"}], [_pair(0, 0), _pair(1, 1)], column_distance
+    )
+    for name, table in {"r": reconciled, "c": conflicts}.items():
+        table.to_csv(tmp_path / f"{name}.csv", index=False)
+    for name, table in {"first": first, "second": second}.items():
+        table.to_excel(tmp_path / f"{name}.xlsx", index=False, engine="openpyxl")
+    paths = [tmp_path / "first.xlsx", tmp_path / "second.xlsx"]
+    assert len(load_sources(paths, read_table(tmp_path / "c.csv"), read_table(tmp_path / "r.csv"))) == 2
 
 
 def test_the_bookkeeping_of_an_earlier_merge_is_not_reviewed():

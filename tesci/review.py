@@ -67,7 +67,10 @@ def _key(value: Any) -> str:
 
     Other spellings of a number stay apart: ``007`` and ``7`` may be two different codes.
     """
-    text = _text(value).strip().removesuffix(" 00:00:00")
+    text = _text(value).strip()
+    if re.search(r":\d\d\.\d+$", text):
+        text = text.rstrip("0").rstrip(".")
+    text = text.removesuffix(" 00:00:00")
     return text.removesuffix(".0") if re.fullmatch(r"-?\d+\.0", text) else text
 
 
@@ -120,9 +123,7 @@ def _matches_conflicts(sources: list[pd.DataFrame], conflicts: pd.DataFrame) -> 
         for pos, name, expected in zip(conflicts[index], conflicts[column], conflicts[value]):
             if name not in table.columns or int(pos) >= len(table):
                 return False
-            value = table[name].iat[int(pos)]
-            # Next to decimals, the conflicts file has a long whole number rounded to a float.
-            if not _same(value, expected) and (_as_float(value) is None or _as_float(value) != _as_float(expected)):
+            if not _same(table[name].iat[int(pos)], expected):
                 return False
     return True
 
@@ -550,9 +551,30 @@ def _is_stale(item: dict, decision: dict) -> bool:
     """Whether the pair is no longer the one that was decided.
 
     Without record ids the conflicting values alone do not identify a pair, so ``records`` also
-    covers the rows it is in, when the reconciled table is there to tell.
+    covers the rows it is in, when the reconciled table is there to tell. A field picked where the
+    records did not conflict is checked by the value it had when it was picked.
     """
-    return any(decision.get(k) and item[k] and decision[k] != item[k] for k in ("fingerprint", "records"))
+    if any(decision.get(k) and item[k] and decision[k] != item[k] for k in ("fingerprint", "records")):
+        return True
+    if not decision.get("fingerprint"):
+        return False
+    shown = {f["column"]: f for f in item["fields"] + item["context"]}
+    for column, field in (decision.get("fields") or {}).items():
+        if column not in shown:
+            return True
+        now = shown[column].get(field.get("choice"))
+        if field.get("choice") != "custom" and "value" in field and now is not None and not _same(now, field["value"]):
+            return True
+    return False
+
+
+def _with_picked_values(item: dict, fields: dict[str, dict]) -> dict[str, dict]:
+    shown = {f["column"]: f for f in item["fields"] + item["context"]}
+    return {
+        column: field if field["choice"] == "custom" or column not in shown
+        else {"choice": field["choice"], "value": shown[column][field["choice"]]}
+        for column, field in fields.items()
+    }
 
 
 def _fold(rows: list[dict], columns: list[str], coordinates: list[tuple[str, str]]) -> dict:
@@ -627,9 +649,12 @@ class _Votes:
             unbeaten = {k: v for k, v in self.won[columns].items() if k not in self.lost.get(columns, ())}
             if len(unbeaten) != 1:
                 self.contradictions.update(columns)
+            lost = self.lost.get(columns, set())
+            # Without a geo rule, merge fills each half of a position separately.
+            mixed = len(columns) > 1 and all(any(k[n] == half for k in lost | set(unbeaten)) for n, half in enumerate(current))
             if current in unbeaten or not unbeaten:
                 pass
-            elif current in self.lost.get(columns, ()):
+            elif current in lost or mixed:
                 row.update(zip(columns, next(iter(unbeaten.values()))))
             else:
                 self.contradictions.update(columns)
@@ -915,6 +940,13 @@ class ReviewSession:
             raise ValueError(f"{self.decisions_path} must hold an object keyed by pair.")
         return decisions
 
+    def decisions_for_page(self) -> dict[str, dict]:
+        """The saved decisions, with the ones that no longer apply marked ``stale``."""
+        return {
+            pair: {**d, "stale": True} if pair in self._by_id and _is_stale(self._by_id[pair], d) else d
+            for pair, d in self.load_decisions().items()
+        }
+
     def save_decisions(self, changes: dict[str, dict | None]) -> dict[str, dict | None]:
         """Merge changes into the decisions file and return the entries as saved.
 
@@ -943,6 +975,8 @@ class ReviewSession:
                     decisions.pop(pair, None)
                     saved[pair] = None
                     continue
+                if entry.get("fields"):
+                    entry["fields"] = _with_picked_values(self._by_id[pair], entry["fields"])
                 entry.update({k: self._by_id[pair][k] for k in ("fingerprint", "records")})
                 entry["updated"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
                 decisions[pair] = saved[pair] = entry
@@ -1013,7 +1047,7 @@ def make_server(session: ReviewSession, port: int = DEFAULT_PORT) -> ThreadingHT
             if self.path == "/api/items":
                 return self._send(200, session.items)
             if self.path == "/api/decisions":
-                return self._answer(session.load_decisions)
+                return self._answer(session.decisions_for_page)
             return self._send(404, {"error": "Not found."})
 
         def do_POST(self):

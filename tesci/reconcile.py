@@ -162,6 +162,19 @@ CONFLICT_COLUMNS = [
 ]
 
 
+def _as_written(rows: list[dict], columns: list[str] | None = None) -> pd.DataFrame:
+    """A table whose cells keep the type they had in the source.
+
+    Left to itself, pandas turns whole numbers next to a blank or a decimal into floats, which
+    writes 2015 as 2015.0 and loses the last digits of a long number.
+    """
+    table = pd.DataFrame(rows, columns=columns, dtype=object)
+    for name in table.columns:
+        if pd.api.types.infer_dtype(table[name], skipna=True) == "datetime":
+            table[name] = table[name].infer_objects()
+    return table
+
+
 def _audit_columns(
     df1: pd.DataFrame, df2: pd.DataFrame, from_to_into: dict[str, str]
 ) -> list[tuple[str, str]]:
@@ -455,8 +468,8 @@ def reconcile_and_audit(
         out_row["_tesci_conflict_count"] = 0
         reconciled_rows.append(out_row)
 
-    conflicts_df = pd.DataFrame(conflicts, columns=CONFLICT_COLUMNS)
-    reconciled_df = pd.DataFrame(reconciled_rows)
+    conflicts_df = _as_written(conflicts, CONFLICT_COLUMNS)
+    reconciled_df = _as_written(reconciled_rows)
     for col_name in ("_tesci_first_index", "_tesci_second_index"):
         if col_name in reconciled_df.columns:
             reconciled_df[col_name] = reconciled_df[col_name].astype("Int64")
@@ -619,8 +632,8 @@ def _reconcile_clusters(
         out_row["_tesci_conflict_count"] = conflict_counts.get(root, 0)
         rows.append(out_row)
 
-    reconciled_df = pd.DataFrame(rows)
-    conflicts_df = pd.DataFrame(conflicts, columns=CONFLICT_COLUMNS)
+    reconciled_df = _as_written(rows)
+    conflicts_df = _as_written(conflicts, CONFLICT_COLUMNS)
     collapsed = [members for members in clusters.values() if len(members) > 1]
     summary = {
         "reconciled_total_rows": len(reconciled_df),

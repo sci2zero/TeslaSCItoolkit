@@ -28,6 +28,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `"https://doi.org/": ""` now works. Other replacements still apply to whole values only.
 - Download: OpenAlex results are requested in a stable order, repeated work ids are dropped, and a
   failed request reports the reason.
+- Similarity: `*-reconciled.csv` and `*-conflicts.csv` keep whole numbers as they were, instead of
+  writing 2015 as 2015.0 and rounding long codes.
 - Adjudicate: concurrent workers no longer lose entries from the decision cache.
 - pandas 3 compatibility:
   - a blank value in a similarity merge's reference column no longer crashes the merge;
