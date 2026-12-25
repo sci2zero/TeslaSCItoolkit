@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 import io
 import json
 import threading
@@ -12,6 +13,7 @@ import pandas as pd
 import pytest
 from click.testing import CliRunner
 
+from tesci import review
 from tesci.review import (
     ReviewSession,
     apply_review_decisions,
@@ -331,6 +333,69 @@ def test_a_carriage_return_inside_a_cell_survives_the_export(merged):
     table.to_csv(merged["reconciled"], index=False, lineterminator="\r\n")
     ReviewSession(merged["conflicts"], merged["decisions"], (), merged["reconciled"], None, merged["out"]).export()
     assert b'"line1\rline2"' in merged["out"].read_bytes()
+
+
+def test_a_code_keeps_its_own_spelling():
+    first = pd.DataFrame({"title": ["One", "Two"], "no": ["007", "e1"], "year": [2015, 2016]})
+    second = pd.DataFrame({"name": ["One", "Two"], "no": ["7", "e1"], "year": [2017, 2016]})
+    reconciled, items, sources = _merge(first, second, [TITLE], [_pair(0, 0), _pair(1, 1)])
+    split, _ = apply_review_decisions(reconciled, items, {"0-0": {"action": "keep_both"}}, sources)
+    assert split["no"].tolist() == ["007", "7", "e1"]
+    pick = {"action": "custom", "fields": {"no": {"choice": "second"}}}
+    picked, _ = apply_review_decisions(reconciled, items, {"0-0": pick}, sources)
+    assert picked["no"].tolist() == ["7", "e1"]
+
+
+def test_only_the_groups_a_reviewer_cut_are_regrouped(monkeypatch):
+    n = 400
+    table = pd.DataFrame({"title": ["Editorial"] * n + ["P", "P"], "year": [2000] * n + [1, 2]})
+    pairs = [_pair(0, k) for k in range(1, n)] + [_pair(n, n + 1)]
+    reconciled, items, sources = _merge(table, table, [{**TITLE, "from_": "title"}], pairs, [table], self_dedup=True)
+    sizes = []
+    split = review._split
+    monkeypatch.setattr(review, "_split", lambda rows, *a: sizes.append(sum(map(len, rows))) or split(rows, *a))
+    result, _ = apply_review_decisions(reconciled, items, {f"{n}-{n + 1}": {"action": "keep_both"}}, sources)
+    assert sizes == [2] and len(result) == 3
+
+
+def test_a_large_cluster_can_be_cut():
+    members = [(0, k) for k in range(3000)]
+    apart = {frozenset((members[0], members[7]))}
+    groups = review._split([members], apart, {}, Counter({frozenset((members[0], members[9])): 1}))
+    assert sorted(map(len, groups)) == [2, 2998]
+    assert [members[7], members[9]] in groups
+
+
+def test_columns_that_may_be_renamed_are_not_offered_without_the_reconciled_table():
+    first = pd.DataFrame({"title": ["One"], "year": [2015]})
+    second = pd.DataFrame({"name": ["One"], "year": [2016]})
+    _, conflicts, _ = reconcile_and_audit(first, second, [TITLE], [_pair(0, 0)], column_distance)
+    (item,) = build_review_items(conflicts, None, [first, second])
+    assert "name" not in {c["column"] for c in item["context"]}
+
+
+def test_a_page_from_an_earlier_merge_cannot_save(merged):
+    session = _session(merged)
+    with pytest.raises(ValueError, match="Reload"):
+        session.save_decisions({"0-0": {"action": "keep_first", "fingerprint": "old"}})
+    current = {k: session.items[0][k] for k in ("fingerprint", "records")}
+    assert session.save_decisions({"0-0": {"action": "keep_first", **current}})["0-0"]["action"] == "keep_first"
+    assert session.save_decisions({"0-0": {"action": "", **current}}) == {"0-0": None}
+
+
+def test_a_failed_export_keeps_the_previous_file(merged, monkeypatch):
+    session = _session(merged)
+    session.export()
+    before = merged["out"].read_bytes()
+
+    def stops_half_way(self, path, **kwargs):
+        path.write_text("id,lab")
+        raise OSError("disk full")
+
+    monkeypatch.setattr(pd.DataFrame, "to_csv", stops_half_way)
+    with pytest.raises(OSError):
+        session.export()
+    assert merged["out"].read_bytes() == before
 
 
 def test_decisions_on_changed_values_are_not_applied(merged):

@@ -39,7 +39,7 @@ import webbrowser
 import pandas as pd
 from rapidfuzz import utils
 
-from tesci.linkage import cluster_labels, normalise_identifier
+from tesci.linkage import MAX_FULLY_COMPARED, cluster_labels, normalise_identifier
 from tesci.markup import strip_markup_text
 from tesci.reconcile import CONFLICT_COLUMNS, _as_float, _coordinates, _is_blank_cell
 from tesci.review_page import PAGE
@@ -63,10 +63,12 @@ def _text(value: Any) -> str:
 
 
 def _key(value: Any) -> str:
-    """What two cells are compared by, so that ``2015`` and ``2015.0`` are the same value."""
-    text = _text(value).strip()
-    number = _as_float(text)
-    return text.removesuffix(" 00:00:00") if number is None else repr(number)
+    """What two cells are compared by, so that ``2015`` and ``2015.0`` are the same value.
+
+    Other spellings of a number stay apart: ``007`` and ``7`` may be two different codes.
+    """
+    text = _text(value).strip().removesuffix(" 00:00:00")
+    return text.removesuffix(".0") if re.fullmatch(r"-?\d+\.0", text) else text
 
 
 def _agree(first: str, second: str) -> bool:
@@ -239,7 +241,8 @@ class _Records:
             return []
         own = {c: c for c in self.sources[0].columns}
         if self.one_table or not self.rows:
-            return [own, own if self.one_table else {**{c: c for c in self.sources[1].columns}, **mapping}]
+            # The other columns may have been renamed, which only the reconciled table can show.
+            return [own, own if self.one_table else {**{c: c for c in self.sources[1].columns if c in own}, **mapping}]
         first, second = ([[_text(v) for v in t[c]] for c in t.columns] for t in self.sources)
         first, second = (dict(zip(t.columns, values)) for t, values in zip(self.sources, (first, second)))
         copies = [(row, m[0][1]) for row, m in zip(self.rows, self.members) if row["_tesci_source"] == "second"]
@@ -527,15 +530,24 @@ def _split(rows: list[list[Record]], apart: set, together: dict, disagreements: 
     The pairs a reviewer joined come first. The rest of each row then stays together as far as
     possible, starting with the records that disagree on the fewest fields.
     """
-    links = list(together) + sorted(
-        (frozenset(pair) for members in rows for pair in combinations(members, 2)), key=lambda p: disagreements[p]
-    )
+    enemies: dict[Record, set[Record]] = {}
+    for one, other in map(tuple, apart):
+        enemies.setdefault(one, set()).add(other)
+        enemies.setdefault(other, set()).add(one)
+    within: list[frozenset] = []
+    for members in rows:
+        if len(members) <= MAX_FULLY_COMPARED:
+            within += map(frozenset, combinations(members, 2))
+        else:
+            anchors = [r for r in members if r in enemies] or members[:1]
+            within += [frozenset((a, r)) for a in anchors for r in members if r != a]
+    links = list(together) + sorted(within, key=lambda p: disagreements[p])
     group = {record: [record] for members in rows for record in members}
     for link in links:
         if not link <= group.keys():
             continue
-        one, other = (group[record] for record in link)
-        if one is other or any(frozenset((a, b)) in apart for a in one for b in other):
+        other, one = sorted((group[record] for record in link), key=len)
+        if one is other or any(group.get(e) is one for r in other for e in enemies.get(r, ())):
             continue
         one.extend(other)
         group.update(dict.fromkeys(other, one))
@@ -683,7 +695,8 @@ def apply_review_decisions(
         origins = sorted(origins, key=lambda n: (losses[n], n))
         members = [record for n in origins for record in records.members[n]]
         rows_here = [records.members[n] for n in origins]
-        for group in _split(rows_here, apart, together, disagreements) if apart else [members]:
+        cut = any(pair <= set(members) for pair in apart) if len(members) > 1 else False
+        for group in _split(rows_here, apart, together, disagreements) if cut else [members]:
             group_of.update(dict.fromkeys(group, len(groups)))
             groups.append((origins, group))
 
@@ -712,14 +725,16 @@ def apply_review_decisions(
         mine = [r for r in records.members[n] if r in group]
         if len(mine) == len(records.members[n]):
             return row
+        paired = {c for pair in coordinates for c in pair}
+        units = coordinates + [(c,) for c in records.columns if c not in paired]
+        filled = {c for columns in units if any(row[c] for c in columns) for c in columns}
         own = []
         for record in mine:
             values = {c: records.cell(record, c) for c in records.columns}
-            records.incomplete.update(c for c, v in values.items() if v is None and row[c])
+            records.incomplete.update(c for c, v in values.items() if v is None and (records.sources or c in filled))
             own.append({c: row[c] if v is None else v for c, v in values.items()})
         out = _fold(own, records.columns, coordinates)
-        paired = {c for pair in coordinates for c in pair}
-        for columns in coordinates + [(c,) for c in records.columns if c not in paired]:
+        for columns in units:
             if any(all(_same(row[c], r[c]) for c in columns) for r in own):
                 out.update((c, row[c]) for c in columns)
         return out
@@ -794,6 +809,14 @@ def _describe_group(
     }
 
 
+def _replace_file(path: Path, write) -> None:
+    """Write a file in full before it takes the place of the previous one."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    write(tmp)
+    tmp.replace(path)
+
+
 class ReviewSession:
     """The files behind one review: what to decide, the decisions so far, and the export."""
 
@@ -834,7 +857,9 @@ class ReviewSession:
     def save_decisions(self, changes: dict[str, dict | None]) -> dict[str, dict | None]:
         """Merge changes into the decisions file and return the entries as saved.
 
-        Keys an entry leaves out keep their saved value, and None removes the decision.
+        Keys an entry leaves out keep their saved value. None, or an entry with nothing left in
+        it, removes the decision. An entry may carry the ``fingerprint`` and ``records`` of the
+        card it was made on, and is refused when that is not the card this review has.
         """
         with self._lock:
             decisions = self.load_decisions()
@@ -847,25 +872,33 @@ class ReviewSession:
                     saved[pair] = None
                     continue
                 validate_decision(change)
+                if _is_stale(self._by_id[pair], change):
+                    raise ValueError("this page shows an earlier merge. Reload it.")
                 entry = {**decisions.get(pair, {})}
                 entry.update({k: change[k] for k in ("action", "fields", "comment") if k in change})
+                if not any(entry.get(k) for k in ("action", "fields", "comment")):
+                    decisions.pop(pair, None)
+                    saved[pair] = None
+                    continue
                 entry.update({k: self._by_id[pair][k] for k in ("fingerprint", "records")})
                 entry["updated"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
                 decisions[pair] = saved[pair] = entry
-            self.decisions_path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self.decisions_path.with_name(self.decisions_path.name + ".tmp")
-            tmp.write_text(json.dumps(decisions, indent=1, ensure_ascii=False), encoding="utf-8")
-            tmp.replace(self.decisions_path)
+            text = json.dumps(decisions, indent=1, ensure_ascii=False)
+            _replace_file(self.decisions_path, lambda path: path.write_text(text, encoding="utf-8"))
             return saved
 
     def export(self) -> dict:
         if self.reconciled is None or self.out_path is None:
             raise ValueError("Pass --reconciled to export a reviewed table.")
         reviewed, summary = apply_review_decisions(self.reconciled, self.items, self.load_decisions(), self.sources)
-        self.out_path.parent.mkdir(parents=True, exist_ok=True)
-        # Fixed so that every platform writes the same bytes. With "\n", Python before 3.13 leaves a
-        # bare carriage return inside a cell unquoted, which splits the row.
-        reviewed.to_csv(self.out_path, index=False, encoding="utf-8", lineterminator="\r\n")
+
+        def write(path: Path) -> None:
+            # Fixed so that every platform writes the same bytes. With "\n", Python before 3.13 leaves a
+            # bare carriage return inside a cell unquoted, which splits the row.
+            reviewed.to_csv(path, index=False, encoding="utf-8", lineterminator="\r\n")
+
+        with self._lock:
+            _replace_file(self.out_path, write)
         return {"out": str(self.out_path), **summary}
 
 
@@ -904,6 +937,8 @@ def make_server(session: ReviewSession, port: int = DEFAULT_PORT) -> ThreadingHT
         def _is_local(self) -> bool:
             # Any website can send requests to localhost, so one that did not come from this page is refused.
             hosts = {f"{name}:{self.server.server_port}" for name in ("127.0.0.1", "localhost")}
+            if self.server.server_port == 80:
+                hosts |= {"127.0.0.1", "localhost"}
             origin = self.headers.get("Origin")
             return self.headers.get("Host") in hosts and (origin is None or origin in {f"http://{h}" for h in hosts})
 
