@@ -344,7 +344,7 @@ def _match_labels_to_candidates(
         return None
 
     def _id_text(v) -> str:
-        if pd.isna(v):
+        if _is_blank(v):
             return ""
         # An integer id column with blanks is read, and exported, as 1.0.
         return re.sub(r"^(-?\d+)\.0$", r"\1", str(v).strip())
@@ -401,6 +401,8 @@ def _match_labels_to_candidates(
     pos_sets: set = set()
     neg_sets: set = set()
     for _, r in ldf.iterrows():
+        if not _id_text(r[c1]) or not _id_text(r[c2]):
+            continue
         k = pair_key_of(_id_text(r[c1]), _id_text(r[c2]))
         yv = 1 if label_col is None else _parse_label(r[label_col])
         if yv == 1:
@@ -412,6 +414,8 @@ def _match_labels_to_candidates(
     for idx, row in features_df.iterrows():
         id1 = _id_text(df1.iloc[int(row["first_index"])].get(first_id_col, ""))
         id2 = _id_text(df2.iloc[int(row["second_index"])].get(second_id_col, ""))
+        if not id1 or not id2:
+            continue
         pair_key = pair_key_of(id1, id2)
         if pair_key in pos_sets:
             idx_list.append(int(idx))

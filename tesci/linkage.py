@@ -23,6 +23,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import json
+import logging
 import math
 from pathlib import Path
 import re
@@ -31,6 +32,8 @@ from typing import Any
 import numpy as np
 import pandas as pd
 from rapidfuzz import fuzz, process, utils
+
+logger = logging.getLogger(__name__)
 
 DECISION_METHODS = ("threshold", "fellegi_sunter", "learned")
 
@@ -453,6 +456,12 @@ def fit_fellegi_sunter_em(
             }
 
     assert best_model is not None
+    if n * min(best_model["pi"], 1.0 - best_model["pi"]) < 1.0:
+        logger.warning(
+            "Fellegi-Sunter put all %d candidate pairs in one class, so it could not tell matches "
+            "from non-matches. Compare more columns or records, or use another decision method.",
+            n,
+        )
     return best_model
 
 
@@ -476,6 +485,9 @@ def predict_fellegi_sunter(
     pi = float(np.clip(model["pi"] if pi_override is None else pi_override, 1e-5, 1.0 - 1e-5))
     logit_post = llr + math.log(pi / (1.0 - pi))
     post = 1.0 / (1.0 + np.exp(-np.clip(logit_post, -40.0, 40.0)))
+    # A fit on few pairs can put everything in the match class. Disagreeing on every field that
+    # can be compared is never evidence for a match.
+    post[(X_disc >= 0).any(axis=1) & (X_disc <= 0).all(axis=1)] = 0.0
     return post, llr
 
 
@@ -731,6 +743,11 @@ def _hungarian_min_cost(cost: np.ndarray) -> list[tuple[int, int]]:
     return [(p[j] - 1, j - 1) for j in range(1, m + 1) if p[j] > 0]
 
 
+def _logit(probs: np.ndarray) -> np.ndarray:
+    p = np.clip(np.asarray(probs, dtype=float), 1e-12, 1.0 - 1e-12)
+    return np.log(p / (1.0 - p))
+
+
 def assign_one_to_one(
     first_indices: np.ndarray,
     second_indices: np.ndarray,
@@ -738,7 +755,10 @@ def assign_one_to_one(
     threshold: float,
     similarity: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Select a maximum-weight 1-to-1 subset of edges among candidates with ``score >= threshold``.
+    """Select the most likely 1-to-1 subset of edges among candidates with ``score >= threshold``.
+
+    Edges are weighted by log-odds above the threshold, so two doubtful pairs do not outvote a
+    near-certain one the way they would if probabilities were summed.
 
     ``similarity``, in [0, 1], decides between edges whose scores are otherwise equal.
 
@@ -750,8 +770,9 @@ def assign_one_to_one(
     qual = np.flatnonzero(scores >= threshold)
     if len(qual) == 0:
         return selected
-    if similarity is not None:
-        scores = np.asarray(scores, dtype=float) + 1e-6 * np.asarray(similarity, dtype=float)
+    log_odds = _logit(scores) - float(_logit(np.array([threshold]))[0])
+    # The offset keeps an edge exactly at the threshold better than no edge.
+    scores = log_odds + 1e-6 * (1.0 + (0.0 if similarity is None else np.asarray(similarity, dtype=float)))
 
     # Build adjacency across bipartite nodes ("1:<i1>", "2:<i2>") to isolate components
     adj: dict[tuple[int, int], list[tuple[tuple[int, int], int]]] = {}

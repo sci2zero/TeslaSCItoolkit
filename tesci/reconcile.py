@@ -134,7 +134,7 @@ def _best_one_to_one(pair_decisions: list[dict]) -> set[tuple[int, int]]:
         np.array([int(d["first_index"]) for d in merged]),
         np.array([int(d["second_index"]) for d in merged]),
         np.array(scores),
-        threshold=0.0,
+        threshold=min(scores),
         similarity=np.array([float(d.get("reference_score") or 0.0) / 100.0 for d in merged]),
     )
     return {
@@ -205,7 +205,7 @@ def reconcile_and_audit(
     shared_columns = [
         (into, into_to_from.get(into, into))
         for into in df1_raw.columns
-        if into_to_from.get(into, into) in df2_raw.columns
+        if into in into_to_from or (into in df2_raw.columns and into not in from_to_into)
     ]
 
     # Deduplicate pair_decisions by (first_index, second_index), prioritising merged pairs
@@ -238,7 +238,7 @@ def reconcile_and_audit(
             audit_into_cols = list(
                 dict.fromkeys(
                     list(from_to_into.values())
-                    + [c for c in df1_raw.columns if c in df2_raw.columns]
+                    + [c for c in df1_raw.columns if c in df2_raw.columns and c not in from_to_into]
                 )
             )
             inv_map = {v: k for k, v in from_to_into.items()}
@@ -270,13 +270,17 @@ def reconcile_and_audit(
                 conflict_type: str | None = None
                 metric_val: float | None = None
 
-                if scorer in ("numeric", "geo") and spec is not None:
-                    dist = column_distance_fn(spec, r2, r1)
-                    if dist is not None:
-                        within = float(spec["similarity"].get("within", 0.0))
-                        if dist > within:
-                            conflict_type = f"{scorer}_conflict"
-                            metric_val = round(float(dist), 4)
+                # No distance when a value is not a number or half a coordinate is missing; the
+                # values themselves are still compared below.
+                dist = (
+                    column_distance_fn(spec, r2, r1)
+                    if spec is not None and scorer in ("numeric", "geo")
+                    else None
+                )
+                if dist is not None:
+                    if dist > float(spec["similarity"].get("within", 0.0)):
+                        conflict_type = f"{scorer}_conflict"
+                        metric_val = round(float(dist), 4)
                 else:
                     # Compare numeric-looking fields (e.g. citation counts) numerically if both parse
                     n1, n2 = _as_float(val1), _as_float(val2)

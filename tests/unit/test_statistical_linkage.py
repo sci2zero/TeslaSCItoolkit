@@ -237,11 +237,12 @@ def test_one_to_one_finds_the_best_total_in_dense_groups():
 
     rng = np.random.default_rng(3)
     for _ in range(20):
-        weights = rng.uniform(0.5, 1.0, size=(5, 5))
-        first, second = (axis.ravel() for axis in np.indices(weights.shape))
-        selected = assign_one_to_one(first, second, weights.ravel(), 0.5)
+        probs = rng.uniform(0.5, 0.99, size=(5, 5))
+        weights = np.log(probs / (1 - probs))
+        first, second = (axis.ravel() for axis in np.indices(probs.shape))
+        selected = assign_one_to_one(first, second, probs.ravel(), 0.5)
         best = max(weights[range(5), list(p)].sum() for p in permutations(range(5)))
-        assert weights.ravel()[selected].sum() == pytest.approx(best)
+        assert weights.ravel()[selected].sum() == pytest.approx(best, abs=1e-4)
 
 
 @pytest.mark.parametrize(
@@ -410,3 +411,55 @@ def test_undecided_labels_are_not_trained_as_negatives(tmp_path):
     rows, y = _match_labels_to_candidates(features, df1, df2, path, "id", "id")
 
     assert (rows.tolist(), y.tolist()) == ([0], [1])
+
+
+@pytest.mark.parametrize("scores", [[1.0, 0.85, 0.85], [0.99, 0.51, 0.51]])
+def test_two_weak_pairs_do_not_outvote_a_strong_one(scores):
+    selected = assign_one_to_one(np.array([0, 0, 1]), np.array([0, 1, 0]), np.array(scores), 0.5)
+
+    assert selected.tolist() == [True, False, False]
+
+
+def test_an_edge_exactly_at_the_threshold_is_kept():
+    first, second = np.array([0, 0]), np.array([0, 1])
+
+    assert assign_one_to_one(first, second, np.array([0.5, 0.5]), 0.5).sum() == 1
+
+
+def test_a_pair_that_disagrees_everywhere_is_never_a_match():
+    levels = np.array([[3, 3]] * 5 + [[0, 0]])
+
+    probs, _ = predict_fellegi_sunter(levels, fit_fellegi_sunter_em(levels, [4, 4]))
+
+    assert probs[-1] == 0.0
+
+
+def test_unparseable_and_partial_values_are_still_conflicts():
+    year = {"from_": "year", "into_": "year", "similarity": {"scorer": "numeric", "within": 0}}
+    df1, df2 = pd.DataFrame({"title": ["same"], "year": ["c. 1990"]}), pd.DataFrame({"title": ["same"], "year": ["2015"]})
+    pair = [{"first_index": 0, "second_index": 0, "merged": True, "bucket": "exact"}]
+
+    _, conflicts, _ = reconcile_and_audit(df1, df2, [_title_column(), year], pair, column_distance)
+
+    assert conflicts[["into_column", "conflict_type"]].values.tolist() == [["year", "value_conflict"]]
+
+
+def test_a_column_mapped_elsewhere_is_not_compared_with_its_namesake():
+    column = {"from_": "year", "into_": "pubyear", "similarity": {"above": 90, "cutoff": 75}}
+    df1 = pd.DataFrame({"title": ["same"], "pubyear": [2001], "year": [1999]})
+    df2 = pd.DataFrame({"title": ["same"], "year": [2001]})
+    pair = [{"first_index": 0, "second_index": 0, "merged": True, "bucket": "exact"}]
+
+    _, conflicts, _ = reconcile_and_audit(df1, df2, [_title_column(), column], pair, column_distance)
+
+    assert conflicts.empty
+
+
+def test_blank_ids_never_match_a_label(tmp_path):
+    features, _, _ = _label_inputs()
+    df = pd.DataFrame({"id": [None, None]})
+    path = _labels(tmp_path, "first_id,second_id,label\n,,duplicate\n")
+
+    rows, _ = _match_labels_to_candidates(features, df, df, path, "id", "id")
+
+    assert len(rows) == 0
