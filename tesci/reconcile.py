@@ -162,6 +162,21 @@ CONFLICT_COLUMNS = [
 ]
 
 
+def exact_cells(table: pd.DataFrame) -> pd.DataFrame:
+    """The table with every cell as its own object, so that picking a row converts nothing.
+
+    pandas reads whole numbers next to a blank as floats. Those are turned back.
+    """
+    out = table.astype(object)
+    for n in range(table.shape[1]):
+        column = table.iloc[:, n]
+        if pd.api.types.is_float_dtype(column.dtype) and column.isna().any():
+            filled = column.dropna()
+            if len(filled) and np.isfinite(filled).all() and (filled == filled.round()).all():
+                out.isetitem(n, pd.Series([None if pd.isna(v) else int(v) for v in column], index=table.index, dtype=object))
+    return out
+
+
 def _as_written(rows: list[dict], columns: list[str] | None = None) -> pd.DataFrame:
     """A table whose cells keep the type they had in the source.
 
@@ -306,6 +321,7 @@ def reconcile_and_audit(
     With ``self_dedup``, both frames are the same table and each duplicate cluster collapses
     into one row; see :func:`_reconcile_clusters`.
     """
+    df1_raw, df2_raw = exact_cells(df1_raw), exact_cells(df2_raw)
     if self_dedup:
         return _reconcile_clusters(
             df1_raw, columns, pair_decisions, column_distance_fn, reconcile_cfg or {}, first_id_col or second_id_col

@@ -276,6 +276,31 @@ def test_split_rows_take_nothing_from_the_other_record():
     assert summary["columns_not_restored"] == []
 
 
+def test_whole_numbers_next_to_a_blank_stay_whole():
+    first = pd.DataFrame({"title": [1, 2], "year": [2015, 2016], "code": [12345678901234567, 5], "size": [1.5, 2.5]})
+    second = pd.DataFrame({"name": [1, 2], "year": [2017, None], "code": [12345678901234999, 5], "size": [1.7, 2.5]})
+    reconciled, items, sources = _merge(first, second, [TITLE], [_pair(0, 0), _pair(1, 1)])
+    assert reconciled["year"].tolist() == ["2015", "2016"]
+    table, _ = apply_review_decisions(reconciled, items, {"0-0": {"action": "keep_second"}}, sources)
+    assert table[["year", "code", "size"]].values.tolist() == [["2017", "12345678901234999", "1.7"], ["2016", "5", "2.5"]]
+
+
+def test_text_that_looks_like_a_number_is_left_alone():
+    first = pd.DataFrame({"title": ["One", "Two"], "section": ["1.2", "3.4"]})
+    second = pd.DataFrame({"name": ["One", "Two"], "section": ["7", "n/a-x"]})
+    reconciled, items, sources = _merge(first, second, [TITLE], [_pair(0, 0), _pair(1, 1)])
+    table, _ = apply_review_decisions(reconciled, items, {"0-0": {"action": "keep_second"}}, sources)
+    assert table["section"].tolist() == ["7", "3.4"]
+
+
+def test_a_saved_pick_can_be_replayed_without_the_sources(merged):
+    pick = {"action": "custom", "fields": {"note": {"choice": "first"}}}
+    _session(merged).save_decisions({"0-0": pick})
+    result = _review(merged, "--reconciled", str(merged["reconciled"]), "--out", str(merged["out"]), "--apply-only")
+    assert result.exit_code == 0, result.output
+    assert _row(read_table(merged["out"]), "id", "A1")["note"] == ""
+
+
 def test_whole_numbers_are_written_like_the_rest_of_their_column():
     first = pd.DataFrame({"title": ["One", "Two"], "year": [2015, 2016], "size": [1.5, 2.5]})
     second = pd.DataFrame({"name": ["One", "Two"], "year": [2017, 2016], "size": [1.7, 2.5]})
@@ -369,8 +394,8 @@ def test_only_the_groups_a_reviewer_cut_are_regrouped(monkeypatch):
 
 def test_a_large_cluster_can_be_cut():
     members = [(0, k) for k in range(3000)]
-    apart = {frozenset((members[0], members[7]))}
-    groups = review._split([members], apart, {}, Counter({frozenset((members[0], members[9])): 1}))
+    enemies = {members[0]: {members[7]}, members[7]: {members[0]}}
+    groups = review._split([members], enemies, [], Counter({frozenset((members[0], members[9])): 1}))
     assert sorted(map(len, groups)) == [1, 2999]
     assert [members[7]] in groups
 
@@ -451,7 +476,8 @@ def test_columns_that_may_be_renamed_are_not_offered_without_the_reconciled_tabl
     second = pd.DataFrame({"name": ["One"], "year": [2016]})
     _, conflicts, _ = reconcile_and_audit(first, second, [TITLE], [_pair(0, 0)], column_distance)
     (item,) = build_review_items(conflicts, None, [first, second])
-    assert "name" not in {c["column"] for c in item["context"]}
+    context = {c["column"]: c for c in item["context"]}
+    assert "name" not in context and context["title"]["second"] is None
 
 
 def test_a_page_from_an_earlier_merge_cannot_save(merged):

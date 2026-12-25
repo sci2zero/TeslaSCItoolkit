@@ -42,7 +42,7 @@ from rapidfuzz import utils
 
 from tesci.linkage import MAX_FULLY_COMPARED, cluster_labels, normalise_identifier
 from tesci.markup import strip_markup_text
-from tesci.reconcile import CONFLICT_COLUMNS, _as_float, _coordinates, _is_blank_cell
+from tesci.reconcile import CONFLICT_COLUMNS, _as_float, _coordinates, _is_blank_cell, exact_cells
 from tesci.review_page import PAGE
 from tesci.scripts.context import Reader
 from tesci.similarity import haversine_km
@@ -100,8 +100,6 @@ def _within(values: Iterable[str], limit: float) -> bool:
 
 
 def _longitudes_by_name(latitude: str, columns: list[str]) -> list[str]:
-    if latitude == "y":
-        return ["x"] if "x" in columns else []
     names = [latitude.replace("lat", lon) for lon in ("long", "lon", "lng")] if "lat" in latitude else []
     return [name for name in names if name in columns]
 
@@ -190,7 +188,7 @@ class _Records:
     def __init__(self, reconciled: pd.DataFrame | None, sources: list[pd.DataFrame] | None):
         self.rows: list[dict] = [] if reconciled is None else _text_rows(reconciled)
         self.columns = [c for c in (reconciled.columns if reconciled is not None else []) if not c.startswith("_tesci_")]
-        self.sources = sources or []
+        self.sources = [exact_cells(table) for table in sources or []]
         kinds = {row["_tesci_source"] for row in self.rows}
         self.one_table = (
             "cluster" in kinds or not kinds & {"both", "second"} if self.rows else len(self.sources) == 1
@@ -205,7 +203,6 @@ class _Records:
         self._names: list[dict[str, str]] = []
         self._source_columns: list[dict[str, str]] = []
         self._possible: dict[str, list[str]] = {}
-        self._styles: dict[str, str] = {}
 
     def record(self, side: int, pos: int) -> Record:
         return (0 if self.one_table else side, pos)
@@ -246,8 +243,8 @@ class _Records:
             return []
         own = {c: c for c in self.sources[0].columns}
         if self.one_table or not self.rows:
-            # The other columns may have been renamed, which only the reconciled table can show.
-            return [own, own if self.one_table else {**{c: c for c in self.sources[1].columns if c in own}, **mapping}]
+            # Only the reconciled table can show whether the other columns were renamed.
+            return [own, own if self.one_table else dict(mapping)]
         first, second = ([[_text(v) for v in t[c]] for c in t.columns] for t in self.sources)
         first, second = (dict(zip(t.columns, values)) for t, values in zip(self.sources, (first, second)))
         copies = [(row, m[0][1]) for row, m in zip(self.rows, self.members) if row["_tesci_source"] == "second"]
@@ -315,32 +312,18 @@ class _Records:
     def _look_up(self, record: Record, column: str) -> str | None:
         side, pos = record
         if self.sources and column in self._source_columns[side]:
-            return self.styled(column, _text(self.sources[side][self._source_columns[side][column]].iat[pos]))
+            return _text(self.sources[side][self._source_columns[side][column]].iat[pos])
         if (record, column) in self.known:
-            return self.styled(column, self.known[record, column])
+            return self.known[record, column]
         n = self.row_of.get(record)
         if n is not None and len(self.members[n]) == 1:
             return self.rows[n][column] if column in self.rows[n] else None
         if not self.sources:
             return None
+        if side == 1 and not self.rows:
+            return None
         unplaced = self._possible.get(column, []) if side == 1 else []
         return None if any(_text(self.sources[side][c].iat[pos]) for c in unplaced) else ""
-
-    def styled(self, column: str, value: str) -> str:
-        """Write a whole number the way the rest of the column does, as ``2015`` or ``2015.0``."""
-        if not re.fullmatch(r"-?\d+(\.0)?", value) or column not in self.columns:
-            return value
-        if column not in self._styles:
-            filled = [row[column] for row in self.rows if row[column]]
-            self._styles[column] = (
-                "plain" if not any("." in v for v in filled)
-                else "decimal" if all(re.fullmatch(r"-?\d+\.\d+", v) for v in filled)
-                else ""
-            )
-        style = self._styles[column]
-        if style == "plain":
-            return value.removesuffix(".0")
-        return f"{value}.0" if style == "decimal" and "." not in value else value
 
 
 def _map_points(first: tuple, second: tuple) -> dict | None:
@@ -605,16 +588,14 @@ def _fold(rows: list[dict], columns: list[str], coordinates: list[tuple[str, str
     return out
 
 
-def _split(rows: list[list[Record]], apart: set, together: dict, disagreements: Counter) -> list[list[Record]]:
-    """Regroup the records of some reconciled rows so that no pair in ``apart`` shares a group.
+def _split(
+    rows: list[list[Record]], enemies: dict[Record, set[Record]], together: list[frozenset], disagreements: Counter
+) -> list[list[Record]]:
+    """Regroup the records of some reconciled rows so that no record shares a group with one of its ``enemies``.
 
     The pairs a reviewer joined come first. The rest of each row then stays together as far as
     possible, starting with the records that disagree on the fewest fields.
     """
-    enemies: dict[Record, set[Record]] = {}
-    for one, other in map(tuple, apart):
-        enemies.setdefault(one, set()).add(other)
-        enemies.setdefault(other, set()).add(one)
     distance: dict[frozenset, float] = {}
     for members in rows:
         if len(members) <= MAX_FULLY_COMPARED:
@@ -626,11 +607,9 @@ def _split(rows: list[list[Record]], apart: set, together: dict, disagreements: 
             for pair in (frozenset((anchor, r)) for r in members if r != anchor):
                 unknown = compared not in pair and pair not in disagreements
                 distance.setdefault(pair, float("inf") if unknown else disagreements[pair])
-    links = list(together) + sorted(distance, key=distance.get)
+    links = together + sorted(distance, key=distance.get)
     group = {record: [record] for members in rows for record in members}
     for link in links:
-        if not link <= group.keys():
-            continue
         other, one = sorted((group[record] for record in link), key=len)
         if one is other or any(group.get(e) is one for r in other for e in enemies.get(r, ())):
             continue
@@ -700,7 +679,8 @@ def _collect_votes(
 
     def value(column: str, choice: str) -> str | None:
         found = fields[column][choice] if column in fields else records.cell(pair[choice == "second"], column)
-        return None if found is None else records.styled(column, found)
+        saved = overrides.get(column, {})
+        return saved.get("value") if found is None and saved.get("choice") == choice else found
 
     def prefer(columns: tuple[str, ...], choice: str) -> None:
         other = "second" if choice == "first" else "first"
@@ -791,11 +771,17 @@ def apply_review_decisions(
     for n, label in enumerate(labels):
         components.setdefault(int(label), []).append(n)
 
-    cut = {
-        int(labels[records.row_of[one]])
-        for one, other in map(tuple, apart)
-        if labels[records.row_of[one]] == labels[records.row_of[other]]
-    }
+    def label_of(record: Record) -> int:
+        return int(labels[records.row_of[record]])
+
+    cut = {label_of(one) for one, other in map(tuple, apart) if label_of(one) == label_of(other)}
+    enemies: dict[Record, set[Record]] = {}
+    for one, other in map(tuple, apart):
+        enemies.setdefault(one, set()).add(other)
+        enemies.setdefault(other, set()).add(one)
+    joins: dict[int, list[frozenset]] = {}
+    for pair in together:
+        joins.setdefault(label_of(next(iter(pair))), []).append(pair)
 
     group_of: dict[Record, int] = {}
     groups: list[tuple[list[int], list[Record]]] = []
@@ -803,7 +789,7 @@ def apply_review_decisions(
         origins = sorted(origins, key=lambda n: (losses[n], n))
         members = [record for n in origins for record in records.members[n]]
         rows_here = [records.members[n] for n in origins]
-        for group in _split(rows_here, apart, together, disagreements) if label in cut else [members]:
+        for group in _split(rows_here, enemies, joins.get(label, []), disagreements) if label in cut else [members]:
             group_of.update(dict.fromkeys(group, len(groups)))
             groups.append((origins, group))
 
