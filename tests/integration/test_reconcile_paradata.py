@@ -347,3 +347,65 @@ def test_training_on_a_staged_config_explains_the_limit(tesci_project, tmp_path)
     result = tesci_project.run("similarity", "train", "-s", table, "-s", table, "--active-band", "5", "-o", str(tmp_path / "q.csv"))
 
     assert "single merge" in str(result.exception)
+
+
+@pytest.mark.integration
+def test_a_record_linked_twice_is_written_once(tesci_project, captured_outputs):
+    tesci_project.write_config(_title_year_config({"top_k": 2}))
+    one = tesci_project.add_csv("a.csv", [
+        {"id": "A0", "Title": "graph neural network for citations", "Year": 2000},
+        {"id": "A1", "Title": "graph neural networks for citations", "Year": 2000},
+    ])
+    two = tesci_project.add_csv("b.csv", [{"id": "B0", "Title": "graph neural networks for citations", "Year": 2000}])
+
+    assert tesci_project.run("similarity", "merge", "-s", str(one), "-s", str(two)).exit_code == 0
+
+    assert captured_outputs["config-final-pairs.csv"]["merged"].all()
+    assert captured_outputs["config-exact-matches.xls"]["id"].tolist() == ["B0"]
+    assert captured_outputs["config-suggested-matches.xls"].empty
+
+
+@pytest.mark.integration
+def test_cutoff_rules_accept_a_doi_written_with_its_url(tesci_project, captured_outputs):
+    config = _title_year_config({"exact_blocking_columns": [{"from_": "DOI", "into_": "DOI"}]})
+    config["join"]["similarity_config"]["merge"]["columns"].append(merge_column("DOI", "DOI", above=100, cutoff=100))
+    tesci_project.write_config(config)
+    row = {"Title": "graph neural networks", "Year": 2000}
+    one = tesci_project.add_csv("a.csv", [{"id": "A0", **row, "DOI": "10.1/x"}])
+    two = tesci_project.add_csv("b.csv", [{"id": "B0", **row, "DOI": "https://doi.org/10.1/X"}])
+
+    assert tesci_project.run("similarity", "merge", "-s", str(one), "-s", str(two)).exit_code == 0
+
+    assert captured_outputs["config-final-pairs.csv"]["bucket"].tolist() == ["exact"]
+
+
+@pytest.mark.integration
+def test_rows_stay_aligned_after_duplicate_removal(tesci_project, captured_outputs):
+    """The default matcher, whose lookups used to drift once a dropped row left a gap."""
+    tesci_project.write_config(_title_year_config(drop_duplicates=True, reconcile={"enabled": True}))
+    rows = [("A0", "wind turbine fatigue"), ("A0", "wind turbine fatigue"), ("A2", "graph neural networks"), ("A3", "quantum optics")]
+    one = tesci_project.add_csv("a.csv", [{"id": i, "Title": t, "Year": 2000} for i, t in rows])
+    two = tesci_project.add_csv("b.csv", [{"id": "B0", "Title": "graph neural networks", "Year": 2000}])
+
+    result = tesci_project.run("similarity", "merge", "-s", str(one), "-s", str(two))
+
+    assert result.exit_code == 0, result.output
+    pairs = captured_outputs["config-final-pairs.csv"]
+    assert pairs.loc[pairs["merged"], ["first_id", "second_id"]].values.tolist() == [["A2", "B0"]]
+
+
+@pytest.mark.integration
+def test_stages_inherit_the_decision_and_reconcile_settings(tesci_project, captured_outputs):
+    config = _title_year_config()
+    config["join"]["similarity_config"]["merge"] = {
+        "decision": {"one_to_one": True},
+        "reconcile": {"enabled": True},
+        "stage_1": {"columns": [merge_column("Title", "Title", above=90, cutoff=75, is_reference=True)]},
+    }
+    tesci_project.write_config(config)
+    table = tesci_project.add_csv("a.csv", [{"id": "A0", "Title": "graph neural networks"}])
+
+    similarity._merge_two_sources(table, table, Config(), stage=1, save_to_disk_name_override="stage.xls", dest=None)
+
+    assert "match_probability" in captured_outputs["stage-pairs.csv"]
+    assert "stage-reconciled.csv" in captured_outputs

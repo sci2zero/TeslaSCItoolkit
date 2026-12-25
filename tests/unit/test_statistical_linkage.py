@@ -352,3 +352,61 @@ def test_reconcile_rejects_rules_for_unknown_columns():
 
     with pytest.raises(ValueError, match="unknown columns: cites"):
         reconcile_and_audit(df, df, [_title_column()], [], column_distance, {"field_rules": {"Cites": "max"}})
+
+
+def _reconcile_one_pair(df1, df2, columns, reconcile=None):
+    pair = [{"first_index": 0, "second_index": 0, "merged": True, "bucket": "exact"}]
+    return reconcile_and_audit(df1, df2, columns, pair, column_distance, reconcile)[0]
+
+
+def test_reconciled_coordinates_come_from_one_record():
+    geo = {
+        "from_": "lat", "into_": "lat",
+        "similarity": {"scorer": "geo", "within": 25, "longitude": {"from_": "lon", "into_": "lon"}},
+    }
+    df1 = pd.DataFrame({"title": ["same"], "lat": [45.0], "lon": [None]})
+    df2 = pd.DataFrame({"title": ["same"], "lat": [10.0], "lon": [20.0]})
+
+    assert _reconcile_one_pair(df1, df2, [_title_column(), geo])[["lat", "lon"]].values.tolist() == [[10.0, 20.0]]
+
+
+def test_mapped_column_wins_over_one_already_named_like_its_target():
+    column = {"from_": "title", "into_": "name", "is_reference": True, "similarity": {"above": 90, "cutoff": 75}}
+    df1 = pd.DataFrame({"name": [None], "year": [2000]})
+    df2 = pd.DataFrame({"name": ["other"], "title": ["right"]})
+
+    row = _reconcile_one_pair(df1, df2, [column]).iloc[0]
+
+    assert (row["name"], row["name (second source)"]) == ("right", "other")
+
+
+def test_most_complete_ignores_columns_only_one_source_has():
+    df1 = pd.DataFrame({"title": ["same"], "a": [1], "b": [None], "only1": ["x"], "only2": ["y"], "only3": ["z"]})
+    df2 = pd.DataFrame({"title": ["same"], "a": [2], "b": [3]})
+
+    row = _reconcile_one_pair(df1, df2, [_title_column()], {"prefer": "most_complete"}).iloc[0]
+
+    assert (row["a"], row["b"], row["only1"]) == (2, 3, "x")
+
+
+def test_low_threshold_needs_no_potential_threshold():
+    validate_decision_config({"method": "fellegi_sunter", "threshold": 0.1}, _sample_columns())
+
+
+@pytest.mark.parametrize("columns", ["first_index,second_index,first_id,second_id,label\n0,1,1.0,2.0,1.0", "first_id,second_id,label\n1.0,2.0,1"])
+def test_integer_ids_read_as_floats_still_match(tmp_path, columns):
+    features, _, _ = _label_inputs()
+    df = pd.DataFrame({"id": [1, 2, None]})
+
+    rows, y = _match_labels_to_candidates(features, df, df, _labels(tmp_path, columns + "\n"), "id", "id")
+
+    assert (rows.tolist(), y.tolist()) == ([0], [1])
+
+
+def test_undecided_labels_are_not_trained_as_negatives(tmp_path):
+    features, df1, df2 = _label_inputs()
+    path = _labels(tmp_path, "first_id,second_id,label\n1,2,duplicate\n2,1,\n1,1,unsure\n")
+
+    rows, y = _match_labels_to_candidates(features, df1, df2, path, "id", "id")
+
+    assert (rows.tolist(), y.tolist()) == ([0], [1])

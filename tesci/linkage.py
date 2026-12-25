@@ -91,7 +91,7 @@ def validate_decision_config(decision: dict | None, columns: list[dict]) -> None
     threshold = decision.get("threshold", 0.5)
     if isinstance(threshold, bool) or not isinstance(threshold, (int, float)) or not (0.0 < threshold <= 1.0):
         raise ValueError('"decision.threshold" must be a probability in (0, 1].')
-    pot_threshold = decision.get("potential_threshold", 0.2)
+    pot_threshold = decision.get("potential_threshold", min(0.2, threshold))
     if (
         isinstance(pot_threshold, bool)
         or not isinstance(pot_threshold, (int, float))

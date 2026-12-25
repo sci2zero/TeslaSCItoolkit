@@ -69,8 +69,31 @@ def _column_mapping_from_to_into(columns: list[dict]) -> dict[str, str]:
     return mapping
 
 
-def _count_non_blank(row: pd.Series) -> int:
-    return sum(1 for v in row.values if not _is_blank_cell(v))
+def _count_non_blank(row: pd.Series, columns: list[str]) -> int:
+    return sum(1 for c in columns if not _is_blank_cell(row[c]))
+
+
+def _second_row_names(df2: pd.DataFrame, from_to_into: dict[str, str]) -> dict[str, str]:
+    """Output name for each second-source column.
+
+    A column that already has the name another one is mapped to keeps its values under a
+    separate name, so that it cannot stand in for the mapped one.
+    """
+    targets = set(from_to_into.values())
+    return {
+        c: from_to_into.get(c, f"{c} (second source)" if c in targets else c) for c in df2.columns
+    }
+
+
+def _coordinates(rows: list[Any], lat: str, lon: str) -> tuple[Any, Any]:
+    """Both coordinates from one record: the first complete one, or else the first with either."""
+    points = [(row.get(lat), row.get(lon)) for row in rows]
+    filled = [[not _is_blank_cell(v) for v in point] for point in points]
+    for wanted in (all, any):
+        for point, has in zip(points, filled):
+            if wanted(has):
+                return tuple(v if ok else None for v, ok in zip(point, has))
+    return None, None
 
 
 def _resolve_cell_value(v1: Any, v2: Any, rule: str, first_wins_ties: bool) -> Any:
@@ -149,9 +172,10 @@ def reconcile_and_audit(
     from_to_into = _column_mapping_from_to_into(columns)
     # Build target schema order: all df1 columns first, plus unmapped df2 columns if union_columns
     target_cols = list(df1_raw.columns)
+    second_names = _second_row_names(df2_raw, from_to_into)
     extra_df2_cols = [
-        c for c in df2_raw.columns
-        if c not in from_to_into and c not in df1_raw.columns
+        name for c, name in second_names.items()
+        if c not in from_to_into and name not in df1_raw.columns
     ]
     if union_columns:
         target_cols.extend(extra_df2_cols)
@@ -177,6 +201,12 @@ def reconcile_and_audit(
         if col["similarity"].get("longitude")
     }
     joined_pairs = _best_one_to_one(pair_decisions)
+    into_to_from = {into: from_ for from_, into in from_to_into.items()}
+    shared_columns = [
+        (into, into_to_from.get(into, into))
+        for into in df1_raw.columns
+        if into_to_from.get(into, into) in df2_raw.columns
+    ]
 
     # Deduplicate pair_decisions by (first_index, second_index), prioritising merged pairs
     seen_pairs: set[tuple[int, int]] = set()
@@ -199,7 +229,7 @@ def reconcile_and_audit(
 
         r1 = df1_raw.iloc[p1]
         r2 = df2_raw.iloc[p2]
-        r2_mapped = r2.rename(from_to_into)
+        r2_mapped = r2.rename(second_names)
         match_score = dec.get("match_probability", dec.get("reference_score"))
 
         pair_conflict_count = 0
@@ -296,20 +326,24 @@ def reconcile_and_audit(
             elif prefer == "second":
                 first_wins = False
             else:
-                first_wins = _count_non_blank(r1) >= _count_non_blank(r2)
+                first_wins = _count_non_blank(r1, [i for i, _ in shared_columns]) >= _count_non_blank(
+                    r2, [f for _, f in shared_columns]
+                )
 
             default_rule = "first" if first_wins else "second"
             out_row: dict[str, Any] = {}
             for col_name in target_cols:
                 v1 = r1[col_name] if col_name in r1.index else None
-                # Handle potential duplicate index labels if two from_ columns mapped to one into_
-                if col_name in r2_mapped.index:
-                    v2_entry = r2_mapped[col_name]
-                    v2 = v2_entry.iloc[0] if isinstance(v2_entry, pd.Series) else v2_entry
-                else:
-                    v2 = None
+                v2 = r2_mapped[col_name] if col_name in r2_mapped.index else None
                 rule = raw_rules.get(col_name, default_rule)
                 out_row[col_name] = _resolve_cell_value(v1, v2, rule, first_wins)
+
+            for lon, geo_col in geo_by_longitude.items():
+                lat = geo_col["into_"].lower()
+                rule = raw_rules.get(lat, default_rule)
+                first_leads = first_wins if rule in ("max", "min") else rule == "first"
+                rows = [r1, r2_mapped] if first_leads else [r2_mapped, r1]
+                out_row[lat], out_row[lon] = _coordinates(rows, lat, lon)
 
             out_row["_tesci_source"] = "both"
             out_row["_tesci_first_id"] = dec.get("first_id")
@@ -335,12 +369,11 @@ def reconcile_and_audit(
         if p2 in matched_second:
             continue
         r2 = df2_raw.iloc[p2]
-        r2_mapped = r2.rename(from_to_into)
+        r2_mapped = r2.rename(second_names)
         out_row = {}
         for col_name in target_cols:
             if col_name in r2_mapped.index:
-                v2_entry = r2_mapped[col_name]
-                v2 = v2_entry.iloc[0] if isinstance(v2_entry, pd.Series) else v2_entry
+                v2 = r2_mapped[col_name]
                 out_row[col_name] = None if _is_blank_cell(v2) else v2
             else:
                 out_row[col_name] = None
