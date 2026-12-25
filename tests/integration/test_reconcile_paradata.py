@@ -1,0 +1,226 @@
+"""Integration tests for Stage-1 statistical merge CLI and Stage-2 consolidation paradata."""
+
+from __future__ import annotations
+
+import pandas as pd
+import pytest
+
+from tests.helpers import merge_column
+
+
+def _consolidation_config(*, method: str = "fellegi_sunter", prefer: str = "first", field_rules: dict | None = None, model_path: str | None = None):
+    decision = {
+        "method": method,
+        "threshold": 0.5,
+        "potential_threshold": 0.2,
+        "one_to_one": True,
+        "top_k": 2,
+        "exact_blocking_columns": [{"from_": "DOI", "into_": "DOI"}],
+    }
+    if model_path:
+        decision["model_path"] = model_path
+    return {
+        "join": {
+            "similarity": True,
+            "similarity_config": {
+                "merge": {
+                    "id_columns": {"first": "ut", "second": "eid"},
+                    "decision": decision,
+                    "reconcile": {
+                        "enabled": True,
+                        "prefer": prefer,
+                        "field_rules": field_rules or {},
+                        "include_potential_conflicts": True,
+                    },
+                    "columns": [
+                        merge_column("Title", "Article Title", above=90, cutoff=70, is_reference=True),
+                        merge_column("Authors", "Authors", above=80, cutoff=40),
+                        merge_column("Year", "Publication Year", above=100, cutoff=100),
+                        {**merge_column("DOI", "DOI", above=100, cutoff=100), "is_identifier": True},
+                    ],
+                }
+            },
+        },
+        "data": {"dest": "merged.xlsx"},
+    }
+
+
+def _two_bibliographic_sources(tesci_project):
+    # Source 1 (WoS-like, with Fast-5K blank citations on W1 & W2)
+    wos = tesci_project.add_csv(
+        "wos.csv",
+        [
+            {"ut": "W1", "Article Title": "Graph Neural Networks for Citation Analysis", "Authors": "Nikolic D; Ivanovic D", "Publication Year": 2025, "DOI": "10.1000/gnn", "Times Cited": None},
+            {"ut": "W2", "Article Title": "Regional Hydropower Optimization in Balkans", "Authors": "Petrovic M", "Publication Year": 2024, "DOI": None, "Times Cited": None},
+            {"ut": "W3", "Article Title": "Radiocarbon Calibration in Central Europe", "Authors": "Markovic A", "Publication Year": 2023, "DOI": "10.1000/c14", "Times Cited": 12},
+            {"ut": "W4", "Article Title": "Unique Web of Science Monograph", "Authors": "Ilic N", "Publication Year": 2021, "DOI": None, "Times Cited": 4},
+        ],
+    )
+    # Source 2 (Scopus-like, with populated citations & a duplicate EID S3b for W3!)
+    scopus = tesci_project.add_csv(
+        "scopus.csv",
+        [
+            {"eid": "S1", "Title": "Graph Neural Networks for Citation Analysis", "Authors": "Nikolić, D.; Ivanović, D.", "Year": 2025, "DOI": "https://doi.org/10.1000/GNN", "Times Cited": 19},
+            {"eid": "S2", "Title": "Regional Hydropower Optimization in Balkans", "Authors": "Petrović, M.", "Year": 2024, "DOI": None, "Times Cited": 7},
+            {"eid": "S3a", "Title": "Radiocarbon Calibration in Central Europe", "Authors": "Markovic, A.", "Year": 2023, "DOI": "10.1000/c14", "Times Cited": 18},
+            # Intra-Scopus duplicate copy of W3 without DOI -> 1-to-1 must prevent double-merging W3!
+            {"eid": "S3b", "Title": "Radiocarbon Calibration in Central Europe", "Authors": "Markovic, A.", "Year": 2023, "DOI": None, "Times Cited": 17},
+            {"eid": "S5", "Title": "Completely Unrelated Quantum Optics Paper", "Authors": "Kovacevic B", "Year": 2020, "DOI": "10.1000/qo", "Times Cited": 3},
+        ],
+    )
+    return wos, scopus
+
+
+@pytest.mark.integration
+def test_fellegi_sunter_1to1_coalesces_blanks_and_exports_conflict_paradata(tesci_project, captured_outputs):
+    tesci_project.write_config(_consolidation_config(method="fellegi_sunter", prefer="first"))
+    wos, scopus = _two_bibliographic_sources(tesci_project)
+
+    result = tesci_project.run("similarity", "merge", "-s", str(wos), "-s", str(scopus))
+    assert result.exit_code == 0, result.output
+
+    pairs = captured_outputs["config-final-pairs.csv"]
+    merged_pairs = pairs[pairs["merged"] == True]
+    # Exact 1-to-1: W1<->S1, W2<->S2, W3<->S3a (S3b blocked from double-linking W3!)
+    assert len(merged_pairs) == 3
+    assert merged_pairs["first_id"].nunique() == 3
+    assert merged_pairs["second_id"].nunique() == 3
+    assert set(zip(merged_pairs["first_id"], merged_pairs["second_id"])) == {
+        ("W1", "S1"),
+        ("W2", "S2"),
+        ("W3", "S3a"),
+    }
+
+    reconciled = captured_outputs["config-final-reconciled.csv"]
+    # 3 merged + 1 WoS singleton (W4) + 2 unmatched Scopus rows (S3b, S5) = 6 consolidated rows
+    assert len(reconciled) == 6
+
+    # Non-blank coalescing: even with prefer="first" (WoS first), blank WoS citations on W1 and W2
+    # are filled from Scopus (19 and 7) rather than overwritten with NaN!
+    by_first = reconciled.set_index("_tesci_first_id")
+    assert by_first.loc["W1", "times cited"] == pytest.approx(19.0)
+    assert by_first.loc["W2", "times cited"] == pytest.approx(7.0)
+    # Where both sides have non-blank citations (W3=12 vs S3a=18), prefer="first" keeps 12 AND logs the conflict!
+    assert by_first.loc["W3", "times cited"] == pytest.approx(12.0)
+
+    conflicts = captured_outputs["config-final-conflicts.csv"]
+    cite_conflicts = conflicts[
+        (conflicts["first_id"] == "W3")
+        & (conflicts["second_id"] == "S3a")
+        & (conflicts["into_column"] == "times cited")
+    ]
+    assert len(cite_conflicts) == 1
+    assert cite_conflicts.iloc[0]["conflict_type"] == "numeric_conflict"
+    assert cite_conflicts.iloc[0]["similarity_or_distance"] == pytest.approx(6.0)
+
+
+@pytest.mark.integration
+def test_train_cli_exports_active_band_and_fits_learned_model_for_merge(tesci_project, captured_outputs, tmp_path):
+    tesci_project.write_config(_consolidation_config(method="fellegi_sunter"))
+    wos, scopus = _two_bibliographic_sources(tesci_project)
+
+    band_csv = tmp_path / "active_band.csv"
+    res_band = tesci_project.run(
+        "similarity", "train", "-s", str(wos), "-s", str(scopus), "--active-band", "4", "-o", str(band_csv)
+    )
+    assert res_band.exit_code == 0, res_band.output
+    band_df = pd.read_csv(band_csv)
+    assert len(band_df) == 4
+    assert {"first_id", "second_id", "fs_probability", "fs_entropy", "label"} <= set(band_df.columns)
+
+    # Supply seed labels and train a compact JSON LearnedModel
+    labels_csv = tmp_path / "labels.csv"
+    pd.DataFrame(
+        [
+            {"first_id": "W1", "second_id": "S1", "label": "duplicate"},
+            {"first_id": "W2", "second_id": "S2", "label": "duplicate"},
+            {"first_id": "W3", "second_id": "S3a", "label": "duplicate"},
+            {"first_id": "W1", "second_id": "S2", "label": "not_duplicate"},
+            {"first_id": "W2", "second_id": "S1", "label": "not_duplicate"},
+            {"first_id": "W1", "second_id": "S5", "label": "not_duplicate"},
+        ]
+    ).to_csv(labels_csv, index=False)
+
+    model_json = tmp_path / "model.json"
+    res_train = tesci_project.run(
+        "similarity", "train", "-s", str(wos), "-s", str(scopus), "--labels", str(labels_csv), "-o", str(model_json)
+    )
+    assert res_train.exit_code == 0, res_train.output
+    assert model_json.exists()
+
+    # Run merge using method="learned" and field_rules={"times cited": "max"}
+    tesci_project.write_config(
+        _consolidation_config(
+            method="learned",
+            prefer="first",
+            field_rules={"times cited": "max"},
+            model_path=str(model_json),
+        )
+    )
+    res_merge = tesci_project.run("similarity", "merge", "-s", str(wos), "-s", str(scopus))
+    assert res_merge.exit_code == 0, res_merge.output
+
+    reconciled = captured_outputs["config-final-reconciled.csv"].set_index("_tesci_first_id")
+    # Under field_rules["times cited"] = "max", W3 (12) vs S3a (18) resolves to 18 while keeping conflict paradata!
+    assert reconciled.loc["W3", "times cited"] == pytest.approx(18.0)
+
+
+@pytest.mark.integration
+def test_radiocarbon_geo_and_age_conflicts_are_exported_as_paradata(tesci_project, captured_outputs):
+    """Geo (>25 km) and numeric age disagreements land in *-conflicts.csv with exact km and BP distances."""
+    aida = tesci_project.add_csv(
+        "aida.csv",
+        [
+            {"DateID": 1, "LabID": "R-350", "CRA": 6540, "Error": 75, "SiteName": "Grotta della Uzzo", "Latitude": 38.1086, "Longitude": 12.7905},
+            {"DateID": 2, "LabID": "GrN-27229", "CRA": 6510, "Error": 70, "SiteName": "Grotta dell'Edera", "Latitude": 44.1960, "Longitude": 8.3200},
+            {"DateID": 3, "LabID": "R-98", "CRA": 3075, "Error": 60, "SiteName": "Isolone del Mincio", "Latitude": 45.3700, "Longitude": 10.7100},
+        ],
+    )
+    p3k = tesci_project.add_csv(
+        "p3k.csv",
+        [
+            {"LabID": "R-350", "Age": 6540, "Error": 75, "SiteName": "Grotta dell'Uzzo", "Lat": 38.1086, "Long": 12.7905},
+            {"LabID": "GRN-27229", "Age": 6510, "Error": 70, "SiteName": "Grotta dell'Edera (Trieste)", "Lat": 45.7560, "Long": 13.6960},
+            {"LabID": "R-98", "Age": 3975, "Error": 60, "SiteName": "Isolone del Mincio", "Lat": 45.3700, "Long": 10.7100},
+        ],
+    )
+    tesci_project.write_config(
+        {
+            "join": {
+                "similarity": True,
+                "similarity_config": {
+                    "merge": {
+                        "id_columns": {"first": "DateID", "second": "LabID"},
+                        "reconcile": {"enabled": True, "prefer": "first", "include_potential_conflicts": True},
+                        "columns": [
+                            merge_column("LabID", "LabID", above=100, cutoff=100, is_reference=True),
+                            {"from_": "Age", "into_": "CRA", "similarity": {"scorer": "numeric", "within": 0}},
+                            {"from_": "Error", "into_": "Error", "similarity": {"scorer": "numeric", "within": 0}},
+                            {
+                                "from_": "Lat",
+                                "into_": "Latitude",
+                                "similarity": {
+                                    "scorer": "geo",
+                                    "within": 25,
+                                    "longitude": {"from_": "Long", "into_": "Longitude"},
+                                },
+                            },
+                        ],
+                    }
+                },
+            },
+            "data": {"dest": "merged.xlsx"},
+        }
+    )
+
+    result = tesci_project.run("similarity", "merge", "-s", str(aida), "-s", str(p3k))
+    assert result.exit_code == 0, result.output
+
+    conflicts = captured_outputs["config-final-conflicts.csv"]
+    geo_c = conflicts[conflicts["conflict_type"] == "geo_conflict"]
+    age_c = conflicts[(conflicts["into_column"] == "cra") & (conflicts["conflict_type"] == "numeric_conflict")]
+
+    assert len(geo_c) == 1
+    assert geo_c.iloc[0]["similarity_or_distance"] == pytest.approx(457.0, abs=1.5)
+    assert len(age_c) == 1
+    assert age_c.iloc[0]["similarity_or_distance"] == pytest.approx(900.0)

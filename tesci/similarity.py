@@ -1,10 +1,24 @@
 from enum import Enum
 import logging
 import math
+import numpy as np
 import pandas as pd
 from pathlib import Path
 from rapidfuzz import fuzz, process, utils
 
+from tesci.linkage import (
+    LearnedModel,
+    assign_one_to_one,
+    binary_entropy,
+    extract_pair_features_and_levels,
+    fit_fellegi_sunter_em,
+    fit_logistic_regression,
+    generate_candidate_pairs,
+    predict_fellegi_sunter,
+    select_active_band_indices,
+    validate_decision_config,
+)
+from tesci.reconcile import reconcile_and_audit, validate_reconcile_config
 from tesci.scripts.context import Config, DataSource, JoinSource, Reader
 from tesci.types import FuzzyColumnCandidates, MatchesPerColumn
 
@@ -290,17 +304,205 @@ def merge(sources: list[Path] | None, dest: Path | None):
         _merge_two_sources(first_src, second_src, config, stage=stage, save_to_disk_name_override=name_override, dest=dest)
 
 
+def _resolve_config_relative_path(raw_path: str | Path) -> Path:
+    p = Path(raw_path)
+    if p.is_absolute() or p.exists():
+        return p
+    in_tesci = Path.cwd() / ".tesci" / p
+    return in_tesci if in_tesci.exists() else p
+
+
+def _match_labels_to_candidates(
+    features_df: pd.DataFrame,
+    df1: pd.DataFrame,
+    df2: pd.DataFrame,
+    labels_path: Path,
+    first_id_col: str | None,
+    second_id_col: str | None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Align a labelled pairs CSV against candidate rows, returning ``(row_indices, y_binary)``."""
+    ldf = pd.read_csv(labels_path)
+    cols_lower = {c.lower(): c for c in ldf.columns}
+
+    def _parse_label(v) -> int | None:
+        s = str(v).strip().lower()
+        if s in ("1", "true", "duplicate", "yes", "y", "same"):
+            return 1
+        if s in ("0", "false", "not_duplicate", "unique", "no", "n", "different"):
+            return 0
+        return None
+
+    label_col = cols_lower.get("label")
+    if {"first_index", "second_index"} <= set(cols_lower) and label_col:
+        pair_to_y: dict[tuple[int, int], int] = {}
+        for _, r in ldf.iterrows():
+            yv = _parse_label(r[label_col])
+            if yv is not None:
+                pair_to_y[(int(r[cols_lower["first_index"]]), int(r[cols_lower["second_index"]]))] = yv
+        idx_list, y_list = [], []
+        for idx, row in features_df.iterrows():
+            key = (int(row["first_index"]), int(row["second_index"]))
+            if key in pair_to_y:
+                idx_list.append(int(idx))
+                y_list.append(pair_to_y[key])
+        return np.array(idx_list, dtype=int), np.array(y_list, dtype=float)
+
+    if not first_id_col or not second_id_col:
+        raise ValueError(
+            'Training from ID-based "labels_path" requires "id_columns.first" and "id_columns.second" in config.'
+        )
+
+    # Support either explicit first_id/second_id columns or two non-label ID columns (e.g. gold pairs CSV)
+    if {"first_id", "second_id"} <= set(cols_lower):
+        c1, c2 = cols_lower["first_id"], cols_lower["second_id"]
+    else:
+        id_cands = [c for lc, c in cols_lower.items() if lc not in ("label", "pair_id", "pair_method")]
+        if len(id_cands) < 2:
+            raise ValueError(f"Could not identify two ID columns in {labels_path}.")
+        c1, c2 = id_cands[0], id_cands[1]
+
+    has_explicit_negatives = False
+    pos_sets: set[frozenset[str]] = set()
+    neg_sets: set[frozenset[str]] = set()
+    for _, r in ldf.iterrows():
+        k = frozenset((str(r[c1]).strip(), str(r[c2]).strip()))
+        yv = 1 if label_col is None else _parse_label(r[label_col])
+        if yv == 1:
+            pos_sets.add(k)
+        elif yv == 0:
+            has_explicit_negatives = True
+            neg_sets.add(k)
+
+    idx_list, y_list = [], []
+    for idx, row in features_df.iterrows():
+        id1 = str(df1.iloc[int(row["first_index"])].get(first_id_col, "")).strip()
+        id2 = str(df2.iloc[int(row["second_index"])].get(second_id_col, "")).strip()
+        pair_key = frozenset((id1, id2))
+        if pair_key in pos_sets:
+            idx_list.append(int(idx))
+            y_list.append(1)
+        elif has_explicit_negatives:
+            if pair_key in neg_sets:
+                idx_list.append(int(idx))
+                y_list.append(0)
+        else:
+            # Gold-positives-only file: unlabelled candidates are treated as non-duplicates
+            idx_list.append(int(idx))
+            y_list.append(0)
+
+    return np.array(idx_list, dtype=int), np.array(y_list, dtype=float)
+
+
+def train_model_or_active_band(
+    first_src: Path,
+    second_src: Path,
+    out_path: Path,
+    labels_path: Path | None = None,
+    active_band_size: int | None = None,
+    top_k: int | None = None,
+    l2_penalty: float = 1.0,
+    config: Config | None = None,
+) -> dict:
+    """Export an active-band labelling queue via 0-label Fellegi-Sunter OR fit & save a LearnedModel."""
+    cfg = config or Config()
+    merge_cfg = cfg.content["join"]["similarity_config"]["merge"]
+    columns = [dict(c, similarity=dict(c["similarity"])) for c in merge_cfg["columns"]]
+    validate_scorers(columns)
+
+    df1 = JoinSource(Reader(Path(first_src)).load(), None).df.rename(columns=str.lower)
+    df2 = JoinSource(Reader(Path(second_src)).load(), None).df.rename(columns=str.lower)
+    for column in columns:
+        _lowercase_column_names(column)
+    if merge_cfg.get("drop_duplicates"):
+        df1 = df1.drop_duplicates()
+        df2 = df2.drop_duplicates()
+    df1 = df1.reset_index(drop=True)
+    df2 = df2.reset_index(drop=True)
+    df1_raw, df2_raw = df1.copy(), df2.copy()
+
+    for column in columns:
+        if not column["similarity"].get("preprocess"):
+            continue
+        for df, col in ((df1, column["into_"]), (df2, column["from_"]), (df1, column["from_"]), (df2, column["into_"])):
+            safe_cast_to_str(df, col)
+        if column.get("preprocess") is not None:
+            _preprocess_data(df1, df2, column["from_"], column["into_"], column["preprocess"])
+
+    reference_column = _get_reference_column(columns)
+    dec_cfg = merge_cfg.get("decision") or {}
+    k = top_k if top_k is not None else int(dec_cfg.get("top_k", 1))
+    exact_block = dec_cfg.get("exact_blocking_columns")
+    candidates = generate_candidate_pairs(df1, df2, reference_column, top_k=k, exact_blocking_columns=exact_block)
+    features_df, X_disc, n_levels, _, feature_names = extract_pair_features_and_levels(
+        df1, df2, candidates, columns, column_distance
+    )
+
+    id_columns = merge_cfg.get("id_columns", {})
+    first_id_col = (id_columns.get("first") or "").lower() or None
+    second_id_col = (id_columns.get("second") or "").lower() or None
+
+    if active_band_size is not None:
+        fs_model = fit_fellegi_sunter_em(X_disc, n_levels)
+        probs, _ = predict_fellegi_sunter(X_disc, fs_model)
+        ent = binary_entropy(probs)
+        chosen = select_active_band_indices(probs, active_band_size)
+        rows = []
+        for idx in chosen:
+            p1 = int(features_df.at[idx, "first_index"])
+            p2 = int(features_df.at[idx, "second_index"])
+            r1, r2 = df1_raw.iloc[p1], df2_raw.iloc[p2]
+            entry = {
+                "first_index": p1,
+                "second_index": p2,
+                "first_id": r1.get(first_id_col) if first_id_col else None,
+                "second_id": r2.get(second_id_col) if second_id_col else None,
+                "fs_probability": round(float(probs[idx]), 4),
+                "fs_entropy": round(float(ent[idx]), 4),
+                "label": "",
+            }
+            for col in columns:
+                ic, fc = col["into_"], col["from_"]
+                entry[f"first_{ic}"] = r1.get(ic)
+                entry[f"second_{fc}"] = r2.get(fc)
+            rows.append(entry)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        pd.DataFrame(rows).to_csv(out_path, index=False)
+        return {"mode": "active_band", "n_candidates": len(candidates), "exported_rows": len(rows), "path": str(out_path)}
+
+    if labels_path is None:
+        raise ValueError("Specify either --active-band N or --labels <path>.")
+
+    tr_idx, y_tr = _match_labels_to_candidates(
+        features_df, df1_raw, df2_raw, Path(labels_path), first_id_col, second_id_col
+    )
+    model = fit_logistic_regression(features_df.iloc[tr_idx], feature_names, y_tr, l2_penalty=l2_penalty)
+    model.save(Path(out_path))
+    return {
+        "mode": "train_learned",
+        "n_candidates": len(candidates),
+        "n_training_pairs": int(len(tr_idx)),
+        "n_features": len(feature_names),
+        "path": str(out_path),
+    }
+
+
 def _merge_two_sources(first_src: Path, second_src: Path, config: Config, stage: int | None, save_to_disk_name_override: str | None, dest: Path | None):
     if stage is not None:
-        stage_config = config.content["join"]["similarity_config"]["merge"][f"stage_{stage}"]
-        columns = stage_config["columns"]
+        merge_section = config.content["join"]["similarity_config"]["merge"][f"stage_{stage}"]
+        columns = merge_section["columns"]
     else:
-        columns = config.content["join"]["similarity_config"]["merge"]["columns"]
+        merge_section = config.content["join"]["similarity_config"]["merge"]
+        columns = merge_section["columns"]
+
+    decision_cfg = merge_section.get("decision")
+    reconcile_cfg = merge_section.get("reconcile")
 
     from_columns = [col["from_"].lower() for col in columns]
     into_columns = [col["into_"].lower() for col in columns]
     assert_no_duplicate_columns(from_columns, into_columns)
     validate_scorers(columns)
+    validate_decision_config(decision_cfg, columns)
+    validate_reconcile_config(reconcile_cfg)
 
     if first_src is not None and second_src is not None:
         first_src = Path(first_src)
@@ -319,9 +521,27 @@ def _merge_two_sources(first_src: Path, second_src: Path, config: Config, stage:
     for column in columns:
         _lowercase_column_names(column)
 
-    if config.content["join"]["similarity_config"]["merge"].get("drop_duplicates"):
+    if merge_section.get("drop_duplicates"):
         df1 = df1.drop_duplicates()
         df2 = df2.drop_duplicates()
+
+    use_statistical_pipeline = bool(
+        decision_cfg
+        and (
+            decision_cfg.get("method", "threshold") != "threshold"
+            or int(decision_cfg.get("top_k", 1)) > 1
+            or bool(decision_cfg.get("one_to_one", False))
+            or bool(decision_cfg.get("exact_blocking_columns"))
+        )
+    )
+    reconcile_enabled = bool(reconcile_cfg and reconcile_cfg.get("enabled", True))
+
+    if use_statistical_pipeline:
+        df1 = df1.reset_index(drop=True)
+        df2 = df2.reset_index(drop=True)
+
+    df1_raw = df1.copy() if (reconcile_enabled or use_statistical_pipeline) else None
+    df2_raw = df2.copy() if (reconcile_enabled or use_statistical_pipeline) else None
 
     for column in columns:
         from_col = column["from_"]
@@ -347,145 +567,262 @@ def _merge_two_sources(first_src: Path, second_src: Path, config: Config, stage:
     # side's row, so without this the pairing the matcher chose is unrecoverable
     # from its output -- and pairing is what an evaluation has to score.
     pair_decisions: list[dict] = []
-    id_columns = config.content["join"]["similarity_config"]["merge"].get("id_columns", {})
+    id_columns = merge_section.get("id_columns", {})
     first_id_col = (id_columns.get("first") or "").lower() or None
     second_id_col = (id_columns.get("second") or "").lower() or None
 
-    def _record_pair(first_pos: int, second_pos: int, state: MergeState, ref_score: float):
+    def _record_pair(
+        first_pos: int,
+        second_pos: int,
+        state: MergeState,
+        ref_score: float,
+        match_prob: float | None = None,
+        entropy: float | None = None,
+    ):
         first_row, second_row = df1.iloc[first_pos], df2.iloc[second_pos]
-        pair_decisions.append(
-            {
-                "bucket": state.name.lower(),
-                "merged": state in (MergeState.EXACT, MergeState.SUGGESTED),
-                "reference_score": ref_score,
-                "first_index": first_pos,
-                "second_index": second_pos,
-                "first_id": first_row.get(first_id_col) if first_id_col else None,
-                "second_id": second_row.get(second_id_col) if second_id_col else None,
-            }
-        )
+        entry = {
+            "bucket": state.name.lower(),
+            "merged": state in (MergeState.EXACT, MergeState.SUGGESTED),
+            "reference_score": ref_score,
+            "first_index": first_pos,
+            "second_index": second_pos,
+            "first_id": first_row.get(first_id_col) if first_id_col else None,
+            "second_id": second_row.get(second_id_col) if second_id_col else None,
+        }
+        if match_prob is not None:
+            entry["match_probability"] = round(float(match_prob), 6)
+        if entropy is not None:
+            entry["entropy"] = round(float(entropy), 6)
+        pair_decisions.append(entry)
 
     common_cols = df1.columns.intersection(df2.columns).tolist()
     print('[df1] Traversing columns: "', columns)
     reference_column = _get_reference_column(columns)
-    # The column loops skip a blank value, so a blank reference would leave a pair with
-    # nothing compared, and a pair with nothing compared falls through to exact. Keeping
-    # blanks out of both the queries and the candidates means that can never happen.
-    first_candidates = _without_blanks(df1[reference_column["into_"]])
-    second_candidates = _without_blanks(df2[reference_column["from_"]])
-    for pos2, (_, data2) in enumerate(df2.iterrows()):
-        row_states = []  # [exact, suggested, potential, no]
-        score = (
-            None
-            if _is_blank(data2[reference_column["from_"]])
-            else process.extractOne(
-                data2[reference_column["from_"]],
-                first_candidates,
-                scorer=fuzz.QRatio,
-                processor=utils.default_process,
-            )
-        )
-        if score is None:
-            no_matches.append((data2, score))
-            continue
-        s2 = df1.iloc[score[2]].copy()
-        for column in columns:
-            state = _column_state(column, data2, s2)
-            if state is not None:
-                row_states.append(state)
 
-        try:
-            s1 = data2
-            if MergeState.NO_MATCH in row_states:
+    if use_statistical_pipeline:
+        method = decision_cfg.get("method", "threshold")
+        top_k = int(decision_cfg.get("top_k", 1))
+        threshold = float(decision_cfg.get("threshold", 0.5))
+        pot_threshold = float(decision_cfg.get("potential_threshold", 0.2))
+        default_1to1 = method in ("fellegi_sunter", "learned")
+        one_to_one = bool(decision_cfg.get("one_to_one", default_1to1))
+        exact_block = decision_cfg.get("exact_blocking_columns")
+
+        candidates = generate_candidate_pairs(
+            df1, df2, reference_column, top_k=top_k, exact_blocking_columns=exact_block
+        )
+        features_df, X_disc, n_levels, _, feature_names = extract_pair_features_and_levels(
+            df1, df2, candidates, columns, column_distance
+        )
+
+        if len(candidates) == 0:
+            probs = np.empty(0, dtype=float)
+            ents = np.empty(0, dtype=float)
+        elif method == "fellegi_sunter":
+            fs_model = fit_fellegi_sunter_em(X_disc, n_levels)
+            probs, _ = predict_fellegi_sunter(X_disc, fs_model)
+            ents = binary_entropy(probs)
+        elif method == "learned":
+            if decision_cfg.get("model_path"):
+                model = LearnedModel.load(_resolve_config_relative_path(decision_cfg["model_path"]))
+            elif isinstance(decision_cfg.get("weights"), dict):
+                model = LearnedModel.from_inline_weights(
+                    decision_cfg["weights"], intercept=float(decision_cfg.get("intercept", 0.0))
+                )
+            else:
+                lbl_path = _resolve_config_relative_path(decision_cfg["labels_path"])
+                tr_idx, y_tr = _match_labels_to_candidates(
+                    features_df, df1_raw, df2_raw, lbl_path, first_id_col, second_id_col
+                )
+                model = fit_logistic_regression(
+                    features_df.iloc[tr_idx],
+                    feature_names,
+                    y_tr,
+                    l2_penalty=float(decision_cfg.get("l2_penalty", 1.0)),
+                )
+                if decision_cfg.get("save_model_path"):
+                    model.save(_resolve_config_relative_path(decision_cfg["save_model_path"]))
+            probs = model.predict_proba(features_df)
+            ents = binary_entropy(probs)
+        else:
+            # Threshold states over top_k / exact-blocking / 1-to-1 graph
+            state_scores = []
+            for p1, p2, _ in candidates:
+                r1, r2 = df1.iloc[p1], df2.iloc[p2]
+                r_states = [st for col in columns if (st := _column_state(col, r2, r1)) is not None]
+                if not r_states or MergeState.NO_MATCH in r_states:
+                    state_scores.append(0.0)
+                elif MergeState.POTENTIAL in r_states:
+                    state_scores.append(max(pot_threshold, 0.35))
+                elif MergeState.SUGGESTED in r_states:
+                    state_scores.append(max(threshold, 0.85))
+                else:
+                    state_scores.append(1.0)
+            probs = np.array(state_scores, dtype=float)
+            ents = binary_entropy(np.clip(probs, 1e-6, 1.0 - 1e-6))
+
+        if len(candidates) > 0 and one_to_one:
+            merged_mask = assign_one_to_one(
+                features_df["first_index"].to_numpy(),
+                features_df["second_index"].to_numpy(),
+                probs,
+                threshold,
+            )
+        else:
+            merged_mask = probs >= threshold
+
+        covered_first: set[int] = set()
+        covered_second: set[int] = set()
+        for idx, (p1, p2, ref_sc) in enumerate(candidates):
+            prob = float(probs[idx])
+            ent_val = float(ents[idx])
+            s2_row = df1.iloc[p1].copy()
+            s1_row = df2.iloc[p2].copy()
+            if bool(merged_mask[idx]):
+                state = MergeState.EXACT if (prob >= 0.999 or ref_sc == 100.0 and prob >= 0.95) else MergeState.SUGGESTED
+                covered_first.add(p1)
+                covered_second.add(p2)
+                res = pd.concat([s1_row, s2_row], join="inner").groupby(level=0).last()
+                if state == MergeState.EXACT:
+                    exact_matches.append((s1_row, (None, ref_sc, p1)))
+                    merged_exact_series.append(res)
+                else:
+                    suggested_matches.append((s1_row, (None, ref_sc, p1)))
+                    merged_suggested_series.append(res)
+            elif prob >= pot_threshold:
+                state = MergeState.POTENTIAL
+                covered_first.add(p1)
+                covered_second.add(p2)
+                potential_matches.append((s1_row, (None, ref_sc, p1)))
+            else:
+                state = MergeState.NO_MATCH
+            _record_pair(p1, p2, state, ref_sc, match_prob=prob, entropy=ent_val)
+
+        for p2 in range(len(df2)):
+            if p2 not in covered_second:
+                no_matches.append((df2.iloc[p2], None))
+        for p1 in range(len(df1)):
+            if p1 not in covered_first:
+                no_matches.append((df1.iloc[p1], None))
+    else:
+        # The column loops skip a blank value, so a blank reference would leave a pair with
+        # nothing compared, and a pair with nothing compared falls through to exact. Keeping
+        # blanks out of both the queries and the candidates means that can never happen.
+        first_candidates = _without_blanks(df1[reference_column["into_"]])
+        second_candidates = _without_blanks(df2[reference_column["from_"]])
+        for pos2, (_, data2) in enumerate(df2.iterrows()):
+            row_states = []  # [exact, suggested, potential, no]
+            score = (
+                None
+                if _is_blank(data2[reference_column["from_"]])
+                else process.extractOne(
+                    data2[reference_column["from_"]],
+                    first_candidates,
+                    scorer=fuzz.QRatio,
+                    processor=utils.default_process,
+                )
+            )
+            if score is None:
                 no_matches.append((data2, score))
-                _record_pair(score[2], pos2, MergeState.NO_MATCH, score[1])
                 continue
-            if MergeState.POTENTIAL in row_states:
-                potential_matches.append((data2, score))
-                _record_pair(score[2], pos2, MergeState.POTENTIAL, score[1])
-                continue
+            s2 = df1.iloc[score[2]].copy()
+            for column in columns:
+                state = _column_state(column, data2, s2)
+                if state is not None:
+                    row_states.append(state)
 
-            if MergeState.SUGGESTED in row_states:
-                suggested_matches.append((data2, score))
-                _record_pair(score[2], pos2, MergeState.SUGGESTED, score[1])
+            try:
+                s1 = data2
+                if MergeState.NO_MATCH in row_states:
+                    no_matches.append((data2, score))
+                    _record_pair(score[2], pos2, MergeState.NO_MATCH, score[1])
+                    continue
+                if MergeState.POTENTIAL in row_states:
+                    potential_matches.append((data2, score))
+                    _record_pair(score[2], pos2, MergeState.POTENTIAL, score[1])
+                    continue
+
+                if MergeState.SUGGESTED in row_states:
+                    suggested_matches.append((data2, score))
+                    _record_pair(score[2], pos2, MergeState.SUGGESTED, score[1])
+                    res = pd.concat([s1, s2], join="inner").groupby(level=0).last()
+                    merged_suggested_series.append(res)
+                    continue
+
+                exact_matches.append((data2, score))
+                _record_pair(score[2], pos2, MergeState.EXACT, score[1])
                 res = pd.concat([s1, s2], join="inner").groupby(level=0).last()
-                merged_suggested_series.append(res)
+                merged_exact_series.append(res)
+
+            except TypeError:
                 continue
 
-            exact_matches.append((data2, score))
-            _record_pair(score[2], pos2, MergeState.EXACT, score[1])
-            res = pd.concat([s1, s2], join="inner").groupby(level=0).last()
-            merged_exact_series.append(res)
+        print('[df2] Traversing columns: "', columns)
+        sorted_exact_matches = sorted(exact_matches, key=lambda x: x[1][2])
+        sorted_suggested_matches = sorted(suggested_matches, key=lambda x: x[1][2])
 
-        except TypeError:
-            continue
-
-    print('[df2] Traversing columns: "', columns)
-    sorted_exact_matches = sorted(exact_matches, key=lambda x: x[1][2])
-    sorted_suggested_matches = sorted(suggested_matches, key=lambda x: x[1][2])
-
-    keys_to_match = {
-        t2[2]: (t1, t2)
-        for t1, t2 in (
-            sorted_exact_matches
-            + sorted_suggested_matches
-            # + sorted_potential_matches
-            # + sorted_no_matches
-        )
-    }
-    skipped = 0
-    for pos1, (idx, data1) in enumerate(df1.iterrows()):
-        if idx in keys_to_match.keys():
-            skipped += 1
-            # already matched
-            continue
-        row_states = []  # [exact, suggested, potential, no]
-        score = (
-            None
-            if _is_blank(data1[reference_column["into_"]])
-            else process.extractOne(
-                data1[reference_column["into_"]],
-                second_candidates,
-                scorer=fuzz.QRatio,
-                processor=utils.default_process,
+        keys_to_match = {
+            t2[2]: (t1, t2)
+            for t1, t2 in (
+                sorted_exact_matches
+                + sorted_suggested_matches
+                # + sorted_potential_matches
+                # + sorted_no_matches
             )
-        )
-        if score is None:
-            no_matches.append((data1, score))
-            continue
-        s2 = df2.iloc[score[2]].copy()
-        for column in columns:
-            state = _column_state(column, s2, data1)
-            if state is not None:
-                row_states.append(state)
-
-        try:
-            s1 = data1
-
-            if MergeState.NO_MATCH in row_states:
+        }
+        skipped = 0
+        for pos1, (idx, data1) in enumerate(df1.iterrows()):
+            if idx in keys_to_match.keys():
+                skipped += 1
+                # already matched
+                continue
+            row_states = []  # [exact, suggested, potential, no]
+            score = (
+                None
+                if _is_blank(data1[reference_column["into_"]])
+                else process.extractOne(
+                    data1[reference_column["into_"]],
+                    second_candidates,
+                    scorer=fuzz.QRatio,
+                    processor=utils.default_process,
+                )
+            )
+            if score is None:
                 no_matches.append((data1, score))
-                _record_pair(pos1, score[2], MergeState.NO_MATCH, score[1])
                 continue
-            if MergeState.POTENTIAL in row_states:
-                potential_matches.append((data1, score))
-                _record_pair(pos1, score[2], MergeState.POTENTIAL, score[1])
-                continue
+            s2 = df2.iloc[score[2]].copy()
+            for column in columns:
+                state = _column_state(column, s2, data1)
+                if state is not None:
+                    row_states.append(state)
 
-            if MergeState.SUGGESTED in row_states:
-                suggested_matches.append((data1, score))
-                _record_pair(pos1, score[2], MergeState.SUGGESTED, score[1])
+            try:
+                s1 = data1
+
+                if MergeState.NO_MATCH in row_states:
+                    no_matches.append((data1, score))
+                    _record_pair(pos1, score[2], MergeState.NO_MATCH, score[1])
+                    continue
+                if MergeState.POTENTIAL in row_states:
+                    potential_matches.append((data1, score))
+                    _record_pair(pos1, score[2], MergeState.POTENTIAL, score[1])
+                    continue
+
+                if MergeState.SUGGESTED in row_states:
+                    suggested_matches.append((data1, score))
+                    _record_pair(pos1, score[2], MergeState.SUGGESTED, score[1])
+                    res = pd.concat([s1, s2], join="inner").groupby(level=0).last()
+                    merged_suggested_series.append(res)
+                    continue
+
+                exact_matches.append((data1, score))
+                _record_pair(pos1, score[2], MergeState.EXACT, score[1])
                 res = pd.concat([s1, s2], join="inner").groupby(level=0).last()
-                merged_suggested_series.append(res)
+                merged_exact_series.append(res)
+
+            except TypeError:
                 continue
-
-            exact_matches.append((data1, score))
-            _record_pair(pos1, score[2], MergeState.EXACT, score[1])
-            res = pd.concat([s1, s2], join="inner").groupby(level=0).last()
-            merged_exact_series.append(res)
-
-        except TypeError:
-            continue
-        pass
+            pass
 
     merged_exact_df = pd.DataFrame(merged_exact_series)
     merged_suggested_df = pd.DataFrame(merged_suggested_series)
@@ -571,6 +908,34 @@ def _merge_two_sources(first_src: Path, second_src: Path, config: Config, stage:
         name_override=pairs_name,
         path_override=path_override,
     )
+
+    if reconcile_enabled and df1_raw is not None and df2_raw is not None:
+        reconciled_df, conflicts_df, rec_summary = reconcile_and_audit(
+            df1_raw=df1_raw,
+            df2_raw=df2_raw,
+            columns=columns,
+            pair_decisions=pair_decisions,
+            column_distance_fn=column_distance,
+            reconcile_cfg=reconcile_cfg,
+            first_id_col=first_id_col,
+            second_id_col=second_id_col,
+        )
+        stem = Path(name_override).stem
+        reconciled_name = reconcile_cfg.get("output") or f"{stem}-reconciled.csv"
+        conflicts_name = reconcile_cfg.get("conflicts_output") or f"{stem}-conflicts.csv"
+        DataSource.save_to_file(
+            reconciled_df,
+            Config(),
+            name_override=reconciled_name,
+            path_override=path_override,
+        )
+        DataSource.save_to_file(
+            conflicts_df,
+            Config(),
+            name_override=conflicts_name,
+            path_override=path_override,
+        )
+        pp.pprint(rec_summary)
 
 
 def _get_multi_stage_nums(config) -> int:
