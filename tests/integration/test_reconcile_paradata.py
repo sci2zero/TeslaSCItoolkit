@@ -5,6 +5,8 @@ from __future__ import annotations
 import pandas as pd
 import pytest
 
+from tesci import similarity
+from tesci.scripts.context import Config
 from tests.helpers import merge_column
 
 
@@ -252,3 +254,96 @@ def test_potential_pairs_keep_both_rows_in_the_bucket_files(tesci_project, captu
     assert result.exit_code == 0, result.output
     assert sorted(captured_outputs["config-potential-matches.xls"]["id"]) == ["A0", "B0"]
     assert set(captured_outputs["config-final.xls"]["id"]) == {"A0", "A1", "B0", "B1"}
+
+
+def _title_year_config(decision=None, at_most=1, **merge):
+    config = _consolidation_config()
+    section = {
+        "id_columns": {"first": "id", "second": "id"},
+        "columns": [
+            merge_column("Title", "Title", above=90, cutoff=75, is_reference=True),
+            {"from_": "Year", "into_": "Year", "similarity": {"scorer": "numeric", "within": 0, "at_most": at_most}},
+        ],
+        **merge,
+    }
+    if decision:
+        section["decision"] = decision
+    config["join"]["similarity_config"]["merge"] = section
+    return config
+
+
+@pytest.mark.integration
+def test_low_thresholds_do_not_merge_what_the_cutoffs_call_potential(tesci_project, captured_outputs):
+    tesci_project.write_config(
+        _title_year_config({"one_to_one": True, "threshold": 0.3, "potential_threshold": 0.0}, at_most=2)
+    )
+    one = tesci_project.add_csv("a.csv", [{"id": "A0", "Title": "graph neural networks", "Year": 2000}])
+    two = tesci_project.add_csv("b.csv", [
+        {"id": "B0", "Title": "graph neural networks", "Year": 2001},
+        {"id": "B1", "Title": "wind turbine fatigue", "Year": 1970},
+    ])
+
+    assert tesci_project.run("similarity", "merge", "-s", str(one), "-s", str(two)).exit_code == 0
+
+    pairs = captured_outputs["config-final-pairs.csv"].set_index("second_id")
+    assert pairs["bucket"].to_dict() == {"B0": "potential", "B1": "no_match"}
+
+
+@pytest.mark.integration
+def test_a_merged_record_is_not_also_listed_as_potential(tesci_project, captured_outputs):
+    tesci_project.write_config(_title_year_config({"one_to_one": True, "top_k": 2}))
+    one = tesci_project.add_csv("a.csv", [
+        {"id": "A0", "Title": "graph neural networks for citations", "Year": 2000},
+        {"id": "A1", "Title": "graph neural network for citation", "Year": 2000},
+    ])
+    two = tesci_project.add_csv("b.csv", [{"id": "B0", "Title": "graph neural networks for citations", "Year": 2000}])
+
+    assert tesci_project.run("similarity", "merge", "-s", str(one), "-s", str(two)).exit_code == 0
+
+    assert captured_outputs["config-exact-matches.xls"]["id"].tolist() == ["B0"]
+    assert captured_outputs["config-potential-matches.xls"]["id"].tolist() == ["A1"]
+
+
+@pytest.mark.integration
+def test_misspelled_columns_stop_a_statistical_merge(tesci_project):
+    config = _title_year_config({"method": "fellegi_sunter", "exact_blocking_columns": [{"from_": "DIO", "into_": "DIO"}]})
+    tesci_project.write_config(config)
+    table = str(tesci_project.add_csv("a.csv", [{"id": "A0", "Title": "graph", "Year": 2000}]))
+
+    result = tesci_project.run("similarity", "merge", "-s", table, "-s", table)
+
+    assert "DIO" in str(result.exception)
+
+
+@pytest.mark.integration
+def test_stages_inherit_duplicate_removal_and_id_columns(tesci_project, captured_outputs):
+    columns = [merge_column("Title", "Title", above=90, cutoff=75, is_reference=True)]
+    config = _title_year_config()
+    config["join"]["multi_stage"] = True
+    config["join"]["similarity_config"]["merge"] = {
+        "drop_duplicates": True,
+        "id_columns": {"first": "id", "second": "id"},
+        "stage_1": {"columns": columns},
+        "stage_2": {"columns": columns},
+    }
+    tesci_project.write_config(config)
+    row = {"id": "B0", "Title": "graph neural networks"}
+    one = tesci_project.add_csv("a.csv", [{"id": "A0", "Title": "graph neural networks"}])
+    two = tesci_project.add_csv("b.csv", [row, row])
+
+    similarity._merge_two_sources(one, two, Config(), stage=1, save_to_disk_name_override="stage.xls", dest=None)
+
+    pairs = captured_outputs["stage-pairs.csv"]
+    assert pairs[["first_id", "second_id"]].values.tolist() == [["A0", "B0"]]
+
+
+@pytest.mark.integration
+def test_training_on_a_staged_config_explains_the_limit(tesci_project, tmp_path):
+    config = _title_year_config()
+    config["join"]["similarity_config"]["merge"] = {"stage_1": {"columns": []}}
+    tesci_project.write_config(config)
+    table = str(tesci_project.add_csv("a.csv", [{"Title": "x"}]))
+
+    result = tesci_project.run("similarity", "train", "-s", table, "-s", table, "--active-band", "5", "-o", str(tmp_path / "q.csv"))
+
+    assert "single merge" in str(result.exception)

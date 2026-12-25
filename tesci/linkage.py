@@ -46,9 +46,32 @@ def normalise_identifier(value: Any) -> str | None:
     if _is_blank_val(value):
         return None
     text = str(value).strip().lower()
-    text = re.sub(r"^https?://(dx\.)?doi\.org/", "", text)
+    text = re.sub(r"^(?:(?:https?://)?(?:dx\.)?doi\.org/|doi:\s*)", "", text)
+    # pandas reads an integer column with blanks as floats, so 123 arrives as "123.0".
+    text = re.sub(r"^(\d+)\.0$", r"\1", text)
     text = text.rstrip(" .")
     return text or None
+
+
+def is_identifier_column(column: dict) -> bool:
+    """Whether a configured column holds identifiers, to be compared after normalisation."""
+    return bool(column.get("is_identifier")) or _slug(column["into_"]) == "doi"
+
+
+def missing_columns(
+    df1: pd.DataFrame, df2: pd.DataFrame, columns: list[dict], decision: dict | None = None
+) -> list[str]:
+    """Describe every configured column name that its source does not have."""
+    pairs = []
+    for column in columns:
+        pairs.append((column["from_"], column["into_"]))
+        longitude = column["similarity"].get("longitude")
+        if longitude:
+            pairs.append((longitude["from_"], longitude["into_"]))
+    pairs += [(c["from_"], c["into_"]) for c in (decision or {}).get("exact_blocking_columns") or []]
+    missing = [f'"{into}" (into_, first source)' for _, into in pairs if into.lower() not in df1.columns]
+    missing += [f'"{from_}" (from_, second source)' for from_, _ in pairs if from_.lower() not in df2.columns]
+    return list(dict.fromkeys(missing))
 
 
 def validate_decision_config(decision: dict | None, columns: list[dict]) -> None:
@@ -185,7 +208,7 @@ def generate_candidate_pairs(
 
 
 def _slug(name: str) -> str:
-    return re.sub(r"[^a-z0-9]+", "_", name.strip().lower()).strip("_")
+    return re.sub(r"[\W_]+", "_", name.strip().lower()).strip("_")
 
 
 def extract_pair_features_and_levels(
@@ -216,6 +239,7 @@ def extract_pair_features_and_levels(
 
     # Move reference column first in FS comparisons so component orientation always checks index 0
     ordered_cols = sorted(columns, key=lambda c: 0 if c.get("is_reference") else 1)
+    used_slugs: dict[str, int] = {}
 
     for col in ordered_cols:
         into_c = col["into_"]
@@ -223,6 +247,9 @@ def extract_pair_features_and_levels(
         sim = col["similarity"]
         scorer = sim.get("scorer", "qratio")
         slug = _slug(into_c)
+        used_slugs[slug] = used_slugs.get(slug, 0) + 1
+        if used_slugs[slug] > 1:
+            slug = f"{slug}_{used_slugs[slug]}"
 
         ratios_or_sim = np.zeros(n, dtype=float)
         missing_arr = np.zeros(n, dtype=float)
@@ -344,8 +371,8 @@ def fit_fellegi_sunter_em(
     """Unsupervised 2-class Fellegi-Sunter EM in pure NumPy.
 
     Missing comparisons (``-1``) contribute zero log-weight under Missing-At-Random.
-    Component label symmetry is broken without supervision by orienting the match class
-    toward higher agreement on the top level of the reference column (column 0).
+    Component label symmetry is broken without supervision by taking the class with the
+    higher expected agreement across all fields as the match class.
     """
     n, n_fields = X_disc.shape
     if n == 0 or n_fields == 0:
@@ -406,10 +433,13 @@ def fit_fellegi_sunter_em(
                 break
             prev_ll = ll
 
-        # Orient match class: sum of upper comparison levels across fields (anchoring on reference col 0)
-        ref_gain = float(m_probs[0][-1] - u_probs[0][-1])
-        total_gain = sum(float(m_j[-1] - u_j[-1]) for m_j, u_j in zip(m_probs, u_probs))
-        if ref_gain < -1e-6 or (abs(ref_gain) <= 1e-6 and total_gain < 0):
+        # The match class is the one whose fields agree more on average. Comparing only the top
+        # level is not enough: when no pair reaches it, it holds nothing but smoothing mass.
+        gain = sum(
+            float((m_j - u_j) @ np.arange(len(m_j))) / max(len(m_j) - 1, 1)
+            for m_j, u_j in zip(m_probs, u_probs)
+        )
+        if gain < 0:
             pi = 1.0 - pi
             m_probs, u_probs = u_probs, m_probs
 
@@ -676,24 +706,18 @@ def _hungarian_min_cost(cost: np.ndarray) -> list[tuple[int, int]]:
         while True:
             used[j0] = True
             i0 = p[j0]
-            row_cost = cost[i0 - 1]
-            delta = np.inf
-            j1 = 0
-            for j in range(1, m + 1):
-                if not used[j]:
-                    cur = row_cost[j - 1] - u[i0] - v[j]
-                    if cur < minv[j]:
-                        minv[j] = cur
-                        way[j] = j0
-                    if minv[j] < delta:
-                        delta = minv[j]
-                        j1 = j
-            for j in range(m + 1):
-                if used[j]:
-                    u[p[j]] += delta
-                    v[j] -= delta
-                else:
-                    minv[j] -= delta
+            free = ~used
+            reduced = np.full(m + 1, np.inf, dtype=float)
+            reduced[1:] = cost[i0 - 1] - u[i0] - v[1:]
+            better = free & (reduced < minv)
+            minv[better] = reduced[better]
+            way[better] = j0
+            j1 = int(np.argmin(np.where(free, minv, np.inf)))
+            delta = minv[j1]
+            # Used columns belong to distinct rows, so this indexed update hits each row once.
+            u[p[used]] += delta
+            v[used] -= delta
+            minv[free] -= delta
             j0 = j1
             if p[j0] == 0:
                 break
@@ -712,17 +736,22 @@ def assign_one_to_one(
     second_indices: np.ndarray,
     scores: np.ndarray,
     threshold: float,
+    similarity: np.ndarray | None = None,
 ) -> np.ndarray:
     """Select a maximum-weight 1-to-1 subset of edges among candidates with ``score >= threshold``.
 
-    Decomposes the thresholded bipartite graph into connected components first so even
-    multi-thousand-record merges solve in a few milliseconds without ``scipy``.
+    ``similarity``, in [0, 1], decides between edges whose scores are otherwise equal.
+
+    Decomposes the thresholded bipartite graph into connected components first, so the cost is
+    set by the largest group of linked records and not by the number of records.
     """
     n = len(scores)
     selected = np.zeros(n, dtype=bool)
     qual = np.flatnonzero(scores >= threshold)
     if len(qual) == 0:
         return selected
+    if similarity is not None:
+        scores = np.asarray(scores, dtype=float) + 1e-6 * np.asarray(similarity, dtype=float)
 
     # Build adjacency across bipartite nodes ("1:<i1>", "2:<i2>") to isolate components
     adj: dict[tuple[int, int], list[tuple[tuple[int, int], int]]] = {}

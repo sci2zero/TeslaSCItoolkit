@@ -14,13 +14,14 @@ from tesci.linkage import (
     fit_fellegi_sunter_em,
     fit_logistic_regression,
     generate_candidate_pairs,
+    missing_columns,
     normalise_identifier,
     predict_fellegi_sunter,
     select_active_band_indices,
     validate_decision_config,
 )
-from tesci.reconcile import validate_reconcile_config
-from tesci.similarity import column_distance
+from tesci.reconcile import reconcile_and_audit, validate_reconcile_config
+from tesci.similarity import _match_labels_to_candidates, column_distance
 
 
 def _sample_columns():
@@ -210,3 +211,144 @@ def test_learned_logistic_regression_handles_dual_doi_and_roundtrips_json(tmp_pa
     assert probs[1] > 0.85
     assert probs[2] > 0.75  # dual-DOI pair merged rather than vetoed!
     assert probs[3:].max() < 0.25
+
+
+def test_fellegi_sunter_is_not_inverted_when_no_reference_value_matches_exactly():
+    """16 pairs agree but their titles only reach level 2; 4 pairs agree on nothing."""
+    levels = np.array([[2, 3, 1]] * 16 + [[0, 0, 0]] * 4)
+
+    probs, _ = predict_fellegi_sunter(levels, fit_fellegi_sunter_em(levels, [4, 4, 2]))
+
+    assert probs[:16].min() > 0.9
+    assert probs[16:].max() < 0.1
+
+
+def test_one_to_one_breaks_equal_scores_by_similarity():
+    first, second, scores = np.array([0, 1]), np.array([0, 0]), np.array([0.85, 0.85])
+
+    selected = assign_one_to_one(first, second, scores, 0.5, similarity=np.array([0.946, 0.977]))
+
+    assert selected.tolist() == [False, True]
+
+
+def test_one_to_one_finds_the_best_total_in_dense_groups():
+    """Checked against every possible assignment."""
+    from itertools import permutations
+
+    rng = np.random.default_rng(3)
+    for _ in range(20):
+        weights = rng.uniform(0.5, 1.0, size=(5, 5))
+        first, second = (axis.ravel() for axis in np.indices(weights.shape))
+        selected = assign_one_to_one(first, second, weights.ravel(), 0.5)
+        best = max(weights[range(5), list(p)].sum() for p in permutations(range(5)))
+        assert weights.ravel()[selected].sum() == pytest.approx(best)
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [(123.0, "123"), (123, "123"), ("doi:10.1/A", "10.1/a"), ("doi.org/10.1/a", "10.1/a")],
+)
+def test_normalise_identifier_covers_numeric_ids_and_bare_doi_prefixes(raw, expected):
+    assert normalise_identifier(raw) == expected
+
+
+def test_non_latin_column_names_keep_separate_features():
+    columns = [
+        {"from_": name, "into_": name, "is_reference": i == 0, "similarity": {"above": 90, "cutoff": 70}}
+        for i, name in enumerate(["\u043d\u0430\u0441\u043b\u043e\u0432", "\u0430\u0443\u0442\u043e\u0440\u0438", "a-b", "a b"])
+    ]
+    df = pd.DataFrame([["same title", "x", "1", "2"]], columns=[c["into_"] for c in columns])
+
+    features, _, _, _, names = extract_pair_features_and_levels(df, df, [(0, 0, 100.0)], columns, column_distance)
+
+    assert len(set(names)) == len(names) == 8
+    assert set(names) <= set(features.columns)
+
+
+def test_missing_columns_name_the_source_that_lacks_them():
+    df1, df2 = pd.DataFrame(columns=["article title"]), pd.DataFrame(columns=["title", "doi"])
+    columns = [{"from_": "title", "into_": "article titel", "similarity": {}}]
+
+    found = missing_columns(df1, df2, columns, {"exact_blocking_columns": [{"from_": "DIO", "into_": "Article Title"}]})
+
+    assert found == ['"article titel" (into_, first source)', '"DIO" (from_, second source)']
+
+
+def _label_inputs():
+    features = pd.DataFrame({"first_index": [0, 1, 0], "second_index": [1, 0, 0]})
+    return features, pd.DataFrame({"id": [1, 2]}), pd.DataFrame({"id": [1, 2]})
+
+
+def _labels(tmp_path, text):
+    path = tmp_path / "labels.csv"
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def test_partly_filled_numeric_labels_are_read(tmp_path):
+    features, df1, df2 = _label_inputs()
+    path = _labels(tmp_path, "first_index,second_index,label\n0,1,1\n1,0,0\n0,0,\n")
+
+    rows, y = _match_labels_to_candidates(features, df1, df2, path, "id", "id")
+
+    assert rows.tolist() == [0, 1]
+    assert y.tolist() == [1, 0]
+
+
+def test_named_id_labels_keep_their_direction_when_sources_share_ids(tmp_path):
+    features, df1, df2 = _label_inputs()
+    path = _labels(tmp_path, "first_id,second_id,label\n1,2,duplicate\n2,1,not_duplicate\n")
+
+    rows, y = _match_labels_to_candidates(features, df1, df2, path, "id", "id")
+
+    assert dict(zip(rows.tolist(), y.tolist())) == {0: 1, 1: 0}
+
+
+def test_labels_exported_from_an_older_source_are_refused(tmp_path):
+    features, df1, df2 = _label_inputs()
+    path = _labels(tmp_path, "first_index,second_index,first_id,second_id,label\n0,1,7,2,1\n")
+
+    with pytest.raises(ValueError, match="source changed"):
+        _match_labels_to_candidates(features, df1, df2, path, "id", "id")
+
+
+def _title_column():
+    return {"from_": "title", "into_": "title", "is_reference": True, "similarity": {"above": 90, "cutoff": 75}}
+
+
+def test_reconcile_joins_the_best_of_several_merged_pairs_and_keeps_the_rest():
+    df1 = pd.DataFrame({"title": ["same"], "cited": [None]})
+    df2 = pd.DataFrame({"title": ["samme", "same"], "cited": [3, 5]})
+    pairs = [
+        {"first_index": 0, "second_index": j, "merged": True, "bucket": "suggested", "reference_score": s}
+        for j, s in [(0, 88.9), (1, 100.0)]
+    ]
+
+    reconciled, _, summary = reconcile_and_audit(df1, df2, [_title_column()], pairs, column_distance)
+
+    assert reconciled[["title", "cited", "_tesci_source"]].values.tolist() == [["same", 5, "both"], ["samme", 3, "second"]]
+    assert summary["merged_pairs_kept_separate"] == 1
+
+
+def test_values_that_agree_are_not_reported_as_conflicts():
+    """Equal DOIs written differently, record ids, and a longitude within the geo tolerance."""
+    geo = {
+        "from_": "lat", "into_": "lat",
+        "similarity": {"scorer": "geo", "within": 25, "longitude": {"from_": "lon", "into_": "lon"}},
+    }
+    df1 = pd.DataFrame({"id": ["A0"], "title": ["same"], "doi": ["10.1/a"], "lat": [45.0], "lon": [10.0]})
+    df2 = pd.DataFrame({"id": ["B0"], "title": ["same"], "doi": ["https://doi.org/10.1/A"], "lat": [45.0], "lon": [10.0001]})
+    pair = [{"first_index": 0, "second_index": 0, "merged": True, "bucket": "exact"}]
+
+    _, near, _ = reconcile_and_audit(df1, df2, [_title_column(), geo], pair, column_distance, first_id_col="id", second_id_col="id")
+    _, far, _ = reconcile_and_audit(df1, df2.assign(lon=12.0), [_title_column(), geo], pair, column_distance, first_id_col="id", second_id_col="id")
+
+    assert near.empty
+    assert set(far["into_column"]) == {"lat", "lon"}
+
+
+def test_reconcile_rejects_rules_for_unknown_columns():
+    df = pd.DataFrame({"title": ["same"]})
+
+    with pytest.raises(ValueError, match="unknown columns: cites"):
+        reconcile_and_audit(df, df, [_title_column()], [], column_distance, {"field_rules": {"Cites": "max"}})

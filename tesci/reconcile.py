@@ -14,8 +14,11 @@ from __future__ import annotations
 
 from typing import Any
 
+import numpy as np
 import pandas as pd
 from rapidfuzz import fuzz, utils
+
+from tesci.linkage import assign_one_to_one, is_identifier_column, normalise_identifier
 
 PREFER_MODES = ("first", "second", "most_complete")
 FIELD_RULES = ("first", "second", "max", "min")
@@ -93,6 +96,29 @@ def _resolve_cell_value(v1: Any, v2: Any, rule: str, first_wins_ties: bool) -> A
     return v1 if first_wins_ties else v2
 
 
+def _best_one_to_one(pair_decisions: list[dict]) -> set[tuple[int, int]]:
+    """The merged pairs to join: at most one per record, preferring the strongest."""
+    merged = [d for d in pair_decisions if d.get("merged")]
+    if not merged:
+        return set()
+    fallback = {"exact": 1.0, "suggested": 0.85}
+    scores = [
+        float(d["match_probability"]) if d.get("match_probability") is not None
+        else fallback.get(str(d.get("bucket")), 0.5)
+        for d in merged
+    ]
+    selected = assign_one_to_one(
+        np.array([int(d["first_index"]) for d in merged]),
+        np.array([int(d["second_index"]) for d in merged]),
+        np.array(scores),
+        threshold=0.0,
+        similarity=np.array([float(d.get("reference_score") or 0.0) / 100.0 for d in merged]),
+    )
+    return {
+        (int(d["first_index"]), int(d["second_index"])) for d, keep in zip(merged, selected) if keep
+    }
+
+
 def reconcile_and_audit(
     df1_raw: pd.DataFrame,
     df2_raw: pd.DataFrame,
@@ -108,6 +134,10 @@ def reconcile_and_audit(
     Uses ``df1_raw`` and ``df2_raw`` (lowercased column headers, *before* string-cast/truncation
     preprocessing) so original titles, diacritics, and numeric types are preserved in the
     reconciled output while conflicts are audited cleanly across all mapped columns.
+
+    Each record joins at most one other. When a matcher without ``one_to_one`` links several
+    records to the same one, the best pair is joined and the other records keep their own rows;
+    the summary counts them as ``merged_pairs_kept_separate``.
     """
     cfg = reconcile_cfg or {}
     prefer = cfg.get("prefer", "first")
@@ -135,6 +165,19 @@ def reconcile_and_audit(
     matched_second: set[int] = set()
     one_sided_missing_by_col: dict[str, int] = {}
 
+    unknown_rules = sorted(set(raw_rules) - set(target_cols))
+    if unknown_rules:
+        raise ValueError(f"reconcile.field_rules names unknown columns: {', '.join(unknown_rules)}.")
+
+    # Comparing the sources' own record ids would report every pair as a conflict.
+    record_id_col = first_id_col if first_id_col == second_id_col and first_id_col not in col_spec_by_into else None
+    geo_by_longitude = {
+        col["similarity"]["longitude"]["into_"].lower(): col
+        for col in columns
+        if col["similarity"].get("longitude")
+    }
+    joined_pairs = _best_one_to_one(pair_decisions)
+
     # Deduplicate pair_decisions by (first_index, second_index), prioritising merged pairs
     seen_pairs: set[tuple[int, int]] = set()
     ordered_decisions = sorted(
@@ -148,9 +191,9 @@ def reconcile_and_audit(
             continue
         seen_pairs.add((p1, p2))
 
-        is_merged = bool(dec.get("merged"))
+        is_merged = (p1, p2) in joined_pairs
         bucket = str(dec.get("bucket", ""))
-        should_audit = is_merged or (include_potential and bucket == "potential")
+        should_audit = bool(dec.get("merged")) or (include_potential and bucket == "potential")
         if not is_merged and not should_audit:
             continue
 
@@ -171,7 +214,7 @@ def reconcile_and_audit(
             inv_map = {v: k for k, v in from_to_into.items()}
             for into_c in audit_into_cols:
                 from_c = inv_map.get(into_c, into_c)
-                if into_c not in df1_raw.columns or from_c not in df2_raw.columns:
+                if into_c not in df1_raw.columns or from_c not in df2_raw.columns or into_c == record_id_col:
                     continue
                 val1 = r1[into_c]
                 val2 = r2[from_c]
@@ -185,6 +228,14 @@ def reconcile_and_audit(
 
                 spec = col_spec_by_into.get(into_c)
                 scorer = spec["similarity"].get("scorer", "qratio") if spec else "qratio"
+
+                geo_col = geo_by_longitude.get(into_c)
+                if geo_col is not None and into_c not in col_spec_by_into:
+                    distance = column_distance_fn(geo_col, r2, r1)
+                    if distance is not None and distance <= float(geo_col["similarity"].get("within", 0.0)):
+                        continue
+                is_identifier = is_identifier_column(spec or {"into_": into_c})
+                same_identifier = is_identifier and normalise_identifier(val1) == normalise_identifier(val2)
 
                 conflict_type: str | None = None
                 metric_val: float | None = None
@@ -206,7 +257,7 @@ def reconcile_and_audit(
                     elif str(val1).strip() != str(val2).strip():
                         norm1 = utils.default_process(str(val1))
                         norm2 = utils.default_process(str(val2))
-                        if norm1 == norm2:
+                        if norm1 == norm2 or same_identifier:
                             if include_formatting:
                                 conflict_type = "formatting_or_case_only"
                                 metric_val = 100.0
@@ -236,7 +287,7 @@ def reconcile_and_audit(
                         }
                     )
 
-        if is_merged and p1 not in matched_first and p2 not in matched_second:
+        if is_merged:
             matched_first.add(p1)
             matched_second.add(p2)
 
@@ -311,6 +362,10 @@ def reconcile_and_audit(
     summary = {
         "reconciled_total_rows": len(reconciled_df),
         "reconciled_merged_pairs": len(matched_first),
+        "merged_pairs_kept_separate": len(
+            {(int(d["first_index"]), int(d["second_index"])) for d in pair_decisions if d.get("merged")}
+            - joined_pairs
+        ),
         "reconciled_first_singletons": len(df1_raw) - len(matched_first),
         "reconciled_second_singletons": len(df2_raw) - len(matched_second),
         "conflict_paradata_rows": len(conflicts_df),
