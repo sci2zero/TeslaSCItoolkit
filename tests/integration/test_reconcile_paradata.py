@@ -350,7 +350,7 @@ def test_training_on_a_staged_config_explains_the_limit(tesci_project, tmp_path)
 
 
 @pytest.mark.integration
-def test_a_record_linked_twice_is_written_once(tesci_project, captured_outputs):
+def test_every_record_is_written_once_when_one_is_linked_twice(tesci_project, captured_outputs):
     tesci_project.write_config(_title_year_config({"top_k": 2}))
     one = tesci_project.add_csv("a.csv", [
         {"id": "A0", "Title": "graph neural network for citations", "Year": 2000},
@@ -362,7 +362,7 @@ def test_a_record_linked_twice_is_written_once(tesci_project, captured_outputs):
 
     assert captured_outputs["config-final-pairs.csv"]["merged"].all()
     assert captured_outputs["config-exact-matches.xls"]["id"].tolist() == ["B0"]
-    assert captured_outputs["config-suggested-matches.xls"].empty
+    assert captured_outputs["config-suggested-matches.xls"]["id"].tolist() == ["A0"]
 
 
 @pytest.mark.integration

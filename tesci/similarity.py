@@ -767,16 +767,26 @@ def _merge_two_sources(first_src: Path, second_src: Path, config: Config, stage:
                 suggested_matches.append(entry)
                 merged_suggested_series.append(merged_row)
 
-        # A merged first-source row is represented by its partner; any other keeps its own row.
+        # A first-source row is represented by the merged partner filed above; any other row,
+        # including one whose partner was filed under a stronger pair, is filed itself.
+        represented = {
+            candidates[idx][0]
+            for idx in strongest.values()
+            if pair_states[idx] in (MergeState.EXACT, MergeState.SUGGESTED)
+        }
         best_first: dict[int, int] = {}
         for (p1, _, _), state in zip(candidates, pair_states):
             best_first[p1] = min(best_first.get(p1, state.value), state.value)
+        bucket_of = {
+            MergeState.EXACT: exact_matches,
+            MergeState.SUGGESTED: suggested_matches,
+            MergeState.POTENTIAL: potential_matches,
+            MergeState.NO_MATCH: no_matches,
+        }
         for p1 in range(len(df1)):
-            state = MergeState(best_first.get(p1, MergeState.NO_MATCH.value))
-            if state == MergeState.POTENTIAL:
-                potential_matches.append((df1.iloc[p1], None))
-            elif state == MergeState.NO_MATCH:
-                no_matches.append((df1.iloc[p1], None))
+            if p1 not in represented:
+                state = MergeState(best_first.get(p1, MergeState.NO_MATCH.value))
+                bucket_of[state].append((df1.iloc[p1], None))
     else:
         # The column loops skip a blank value, so a blank reference would leave a pair with
         # nothing compared, and a pair with nothing compared falls through to exact. Keeping
