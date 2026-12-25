@@ -13,9 +13,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   by great-circle distance in kilometres, with `within` and an optional `at_most` in place of
   `above` and `cutoff`. See `examples/radiocarbon/README.md`.
 - Examples 08 to 10 and a radiocarbon sample, merging the AIDA and p3k14c databases.
+- Similarity: `merge` and `train` accept a single `--src` and deduplicate it against itself. Each
+  group of duplicates becomes one row in `*-reconciled.csv`, with its disagreements in
+  `*-conflicts.csv`.
+- Similarity: `preprocess.strip_tags` removes HTML, XML and MathML markup, and
+  `preprocess.remove` deletes literal text.
 
 ## Fixed
 
+- Similarity: `preprocess.replace` with an empty replacement strips the text wherever it occurs, so
+  `"https://doi.org/": ""` now works. Other replacements still apply to whole values only.
+- Download: OpenAlex results are requested in a stable order, repeated work ids are dropped, and a
+  failed request reports the reason.
+- Adjudicate: concurrent workers no longer lose entries from the decision cache.
 - pandas 3 compatibility:
   - a blank value in a similarity merge's reference column no longer crashes the merge;
   - a blank title no longer crashes the legacy title-set evaluation;

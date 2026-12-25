@@ -17,6 +17,9 @@ Implements Stage-1 linkage without adding external runtime dependencies beyond `
 4. Global 1-to-1 bipartite assignment: connected-component decomposition paired with an
    exact Kuhn-Munkres (Hungarian) maximum-weight bipartite solver so each record in
    source 1 links to at most one record in source 2.
+
+A table can also be linked against itself (``self_dedup``): each unordered pair of distinct
+rows is a candidate once, and linked rows are grouped into duplicate clusters.
 """
 
 from __future__ import annotations
@@ -115,6 +118,8 @@ def validate_decision_config(decision: dict | None, columns: list[dict]) -> None
     for entry in col_Check:
         if not isinstance(entry, dict) or not {"from_", "into_"} <= set(entry.keys()):
             raise ValueError('Each entry in "decision.exact_blocking_columns" needs "from_" and "into_".')
+    if not isinstance(decision.get("self_dedup", False), bool):
+        raise ValueError('"decision.self_dedup" must be yes or no.')
 
 
 # ---------------------------------------------------------------------------
@@ -128,12 +133,16 @@ def generate_candidate_pairs(
     reference_column: dict,
     top_k: int = 1,
     exact_blocking_columns: list[dict] | None = None,
+    self_dedup: bool = False,
 ) -> list[tuple[int, int, float]]:
     """Generate unique ``(first_pos, second_pos, reference_score)`` candidate pairs.
 
     Combines symmetric bidirectional ``top_k`` retrieval on the reference column
     (ignoring blank values on both sides) with optional exact normalised identifier
     blocking (such as DOI equality).
+
+    With ``self_dedup``, ``df1`` and ``df2`` are the same table: a row is never paired with
+    itself, and every pair is returned once with ``first_pos < second_pos``.
     """
     into_col = reference_column["into_"]
     from_col = reference_column["from_"]
@@ -151,7 +160,15 @@ def generate_candidate_pairs(
 
     best_ref_score: dict[tuple[int, int], float] = {}
 
-    if first_choices and second_choices:
+    if self_dedup:
+        # Scoring is symmetric, so querying each row once covers both directions.
+        processed = {pos: utils.default_process(str(value)) for pos, value in first_choices.items()}
+        for pos, query in processed.items():
+            hits = process.extract(query, processed, scorer=fuzz.QRatio, processor=None, limit=top_k + 1)
+            others = [(int(other), float(sc)) for _, sc, other in hits if int(other) != pos]
+            for other, sc in others[:top_k]:
+                best_ref_score[(min(pos, other), max(pos, other))] = sc
+    elif first_choices and second_choices:
         for pos2, query2 in second_choices.items():
             hits = process.extract(
                 query2,
@@ -193,6 +210,8 @@ def generate_candidate_pairs(
             if key is not None and key in idx1:
                 v2 = df2.iloc[pos2][from_col]
                 for pos1 in idx1[key]:
+                    if self_dedup and pos1 >= pos2:
+                        continue
                     pair = (pos1, pos2)
                     if pair not in best_ref_score:
                         v1 = df1.iloc[pos1][into_col]
@@ -833,4 +852,57 @@ def assign_one_to_one(
             if c < nv and (r, c) in best_edge:
                 selected[best_edge[(r, c)]] = True
 
+    return selected
+
+
+# ---------------------------------------------------------------------------
+# 6. Duplicate Clusters Within One Table
+# ---------------------------------------------------------------------------
+
+
+def cluster_labels(n_rows: int, edges) -> np.ndarray:
+    """Label each row with the smallest row position it is connected to through ``edges``."""
+    parent = list(range(n_rows))
+
+    def find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    for a, b in edges:
+        ra, rb = find(int(a)), find(int(b))
+        if ra != rb:
+            parent[max(ra, rb)] = min(ra, rb)
+    return np.array([find(x) for x in range(n_rows)], dtype=int)
+
+
+def assign_self_dedup_clusters(
+    n_rows: int,
+    pairs: list[tuple[int, int]],
+    scores: np.ndarray,
+    threshold: float,
+    one_to_one: bool = False,
+    similarity: np.ndarray | None = None,
+) -> np.ndarray:
+    """Select which candidate ``pairs`` of a self-deduplication belong to one duplicate cluster.
+
+    By default links are transitive: if A-B and B-C reach ``threshold``, then A-C is selected
+    too, whatever its own score. With ``one_to_one`` each row joins at most one pair, taking the
+    highest-scoring pairs first; ``similarity`` decides between equal scores.
+    """
+    qualifying = [idx for idx in range(len(pairs)) if scores[idx] >= threshold]
+    selected = np.zeros(len(pairs), dtype=bool)
+    if one_to_one:
+        used: set[int] = set()
+        ties = np.zeros(len(pairs)) if similarity is None else similarity
+        for idx in sorted(qualifying, key=lambda i: (-float(scores[i]), -float(ties[i]), pairs[i])):
+            if used.isdisjoint(pairs[idx]):
+                selected[idx] = True
+                used.update(pairs[idx])
+        return selected
+
+    labels = cluster_labels(n_rows, [pairs[idx] for idx in qualifying])
+    for idx, (a, b) in enumerate(pairs):
+        selected[idx] = labels[a] == labels[b]
     return selected
