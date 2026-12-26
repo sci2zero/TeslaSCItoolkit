@@ -386,6 +386,8 @@ def reconcile_and_audit(
         r2 = df2_raw.iloc[p2]
         r2_mapped = r2.rename(second_names)
         match_score = dec.get("match_probability", dec.get("reference_score"))
+        first_id = r1[first_id_col] if first_id_col in df1_raw.columns else dec.get("first_id")
+        second_id = r2[second_id_col] if second_id_col in df2_raw.columns else dec.get("second_id")
 
         pair_conflict_count = 0
         if should_audit:
@@ -405,8 +407,8 @@ def reconcile_and_audit(
                         "match_score": match_score,
                         "first_index": p1,
                         "second_index": p2,
-                        "first_id": dec.get("first_id"),
-                        "second_id": dec.get("second_id"),
+                        "first_id": first_id,
+                        "second_id": second_id,
                         **conflict,
                     }
                 )
@@ -440,8 +442,8 @@ def reconcile_and_audit(
                 out_row[lat], out_row[lon] = _coordinates(rows, lat, lon)
 
             out_row["_tesci_source"] = "both"
-            out_row["_tesci_first_id"] = dec.get("first_id")
-            out_row["_tesci_second_id"] = dec.get("second_id")
+            out_row["_tesci_first_id"] = first_id
+            out_row["_tesci_second_id"] = second_id
             out_row["_tesci_first_index"] = p1
             out_row["_tesci_second_index"] = p2
             out_row["_tesci_match_score"] = match_score

@@ -5,6 +5,8 @@ from __future__ import annotations
 from collections import Counter
 import io
 import json
+import shutil
+import subprocess
 import threading
 import urllib.error
 import urllib.request
@@ -23,6 +25,7 @@ from tesci.review import (
     make_server,
     read_table,
 )
+from tesci.review_page import PAGE
 from tesci.reconcile import reconcile_and_audit
 from tesci.scripts.similarity import similarity_cli
 from tesci.similarity import column_distance
@@ -547,6 +550,56 @@ def test_times_with_fractions_match_their_source(tmp_path):
         table.to_excel(tmp_path / f"{name}.xlsx", index=False, engine="openpyxl")
     paths = [tmp_path / "first.xlsx", tmp_path / "second.xlsx"]
     assert len(load_sources(paths, read_table(tmp_path / "c.csv"), read_table(tmp_path / "r.csv"))) == 2
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="needs Node.js to parse the page's script")
+def test_the_script_of_the_page_parses(tmp_path):
+    script = PAGE.split("<script>")[1].split("</script>")[0].replace("__META__", "{}")
+    (tmp_path / "page.js").write_text(script, encoding="utf-8")
+    result = subprocess.run(["node", "--check", str(tmp_path / "page.js")], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+
+
+def test_long_numbers_next_to_a_blank_match_their_source(tmp_path):
+    first = pd.DataFrame({"title": ["One", "Two"], "code": [12345678901234568, None]})
+    second = pd.DataFrame({"title": ["One"], "code": [22345678901234568]})
+    reconciled, conflicts, _ = reconcile_and_audit(
+        first, second, [{**TITLE, "from_": "title"}], [_pair(0, 0)], column_distance
+    )
+    for name, table in {"first": first, "second": second, "r": reconciled, "c": conflicts}.items():
+        table.to_csv(tmp_path / f"{name}.csv", index=False)
+    assert load_sources([tmp_path / "first.csv", tmp_path / "second.csv"], read_table(tmp_path / "c.csv"))
+
+
+def test_ids_are_written_one_way():
+    first = pd.DataFrame({"no": [11, 12, None], "title": ["One", "Two", "Three"], "year": [1, 2, 3]})
+    second = pd.DataFrame({"title": ["One"], "year": [9]})
+    pair = {**_pair(0, 0), "first_id": 11.0}
+    reconciled, items, _ = _merge(first, second, [{**TITLE, "from_": "title"}], [pair], first_id_col="no")
+    assert reconciled["_tesci_first_id"].tolist() == ["11", "12", ""] and items[0]["first_id"] == "11"
+
+
+def test_a_reconciled_table_from_another_merge_is_refused():
+    columns = [{**TITLE, "from_": "title"}]
+    tables = [pd.DataFrame({"title": ["A"], "y": [y]}) for y in (1, 4, 7)]
+    _, conflicts, _ = reconcile_and_audit(tables[0], tables[1], columns, [_pair(0, 0)], column_distance)
+    other, _, _ = reconcile_and_audit(tables[2], tables[2], columns, [_pair(0, 0)], column_distance)
+    apart, _, _ = reconcile_and_audit(tables[0], tables[1], columns, [_pair(0, 0, "potential")], column_distance)
+    for reconciled in (other, apart):
+        with pytest.raises(ValueError, match="same merge"):
+            build_review_items(conflicts, reconciled)
+    reviewed = other.assign(_tesci_review_status="")
+    with pytest.raises(ValueError, match="reviewed already"):
+        build_review_items(conflicts, reviewed)
+
+
+def test_a_name_two_source_columns_could_explain_is_not_guessed():
+    first = pd.DataFrame({"title": ["A"], "amount": [1], "site": ["x"]})
+    second = pd.DataFrame({"title": ["A", "B"], "total": [1, 5], "amount": [2, 5], "site": ["y", "z"]})
+    columns = [{**TITLE, "from_": "title"}, {"into_": "amount", "from_": "total", "similarity": {"scorer": "numeric", "within": 0}}]
+    reconciled, items, sources = _merge(first, second, columns, [_pair(0, 0)], reconcile_cfg={"union_columns": False})
+    table, summary = apply_review_decisions(reconciled, items, {"0-0": {"action": "keep_both"}}, sources)
+    assert table["amount"].tolist() == ["1", "1", "5"]
 
 
 def test_the_bookkeeping_of_an_earlier_merge_is_not_reviewed():

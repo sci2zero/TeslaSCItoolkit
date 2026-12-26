@@ -25,6 +25,7 @@ from __future__ import annotations
 
 from collections import Counter
 from datetime import datetime, timezone
+from functools import lru_cache
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from itertools import combinations
@@ -136,7 +137,7 @@ def load_sources(
 
     def fits(tables: list[pd.DataFrame]) -> bool:
         return all(len(tables[side]) == size for side, size in sizes.items() if side < len(tables)) and (
-            _matches_conflicts(tables, conflicts)
+            _matches_conflicts([exact_cells(table) for table in tables], conflicts)
         )
 
     sources = [Reader(path).load().rename(columns=str.lower) for path in paths]
@@ -189,6 +190,8 @@ class _Records:
         self.rows: list[dict] = [] if reconciled is None else _text_rows(reconciled)
         self.columns = [c for c in (reconciled.columns if reconciled is not None else []) if not c.startswith("_tesci_")]
         self.sources = [exact_cells(table) for table in sources or []]
+        if reconciled is not None and "_tesci_review_status" in reconciled.columns:
+            raise ValueError("This table has been reviewed already. Pass the *-reconciled.csv that merge wrote.")
         kinds = {row["_tesci_source"] for row in self.rows}
         self.one_table = (
             "cluster" in kinds or not kinds & {"both", "second"} if self.rows else len(self.sources) == 1
@@ -275,22 +278,32 @@ class _Records:
                 names[c] = free[0]
 
         by_name = {c: [n for n in (f"{c}{SECOND_SUFFIX}", c) if n in self.columns] for c in second}
-        # A shared name is weak evidence, since the column may have been renamed to make room for
-        # another one, so names that the values confirm go first.
+        renamed = [c for c in second if not by_name[c]]
+
+        @lru_cache(maxsize=None)
+        def fits(c: str, target: str) -> bool:
+            return possible(c, target) and supported(c, target)
+
+        def contested(c: str, target: str, test=possible) -> bool:
+            """Whether a column that was renamed may be the one behind a name ``c`` shares."""
+            return target == c and any(r not in names and test(r, target) for r in renamed)
+
+        # A shared name is weak evidence, since the column may have been left out to make room for
+        # a renamed one, so names that the values confirm go first.
         for c in second:
             if c not in names:
-                place(c, [n for n in by_name[c] if possible(c, n) and (n not in first or supported(c, n))])
+                place(c, [n for n in by_name[c] if possible(c, n) and (n not in first or fits(c, n) and not contested(c, n, fits))])
         for c in second:
             if c not in names:
-                free = set(self.columns) - set(names.values())
-                place(c, [n for n in self.columns if n in free and possible(c, n) and supported(c, n)], only=True)
+                free = {n for n in self.columns if n not in second or n in names or not fits(n, n)} - set(names.values())
+                place(c, [n for n in self.columns if n in free and fits(c, n)], only=True)
         for c in second:
             if c not in names:
-                place(c, [n for n in by_name[c] if possible(c, n)])
+                place(c, [n for n in by_name[c] if possible(c, n) and not contested(c, n)])
         for c in second:
             # Record ids share a name and always differ, and merge does not report them.
             if c not in names:
-                place(c, [n for n in by_name[c] if copied(c, n)])
+                place(c, [n for n in by_name[c] if copied(c, n) and not contested(c, n)])
         for c in second:
             if c not in names:
                 for n in self.columns:
@@ -395,6 +408,26 @@ def _find_coordinates(
     return pairs
 
 
+def _check_same_merge(records: _Records, first: Record, second: Record, found: list[dict]) -> None:
+    """Refuse a reconciled table that does not hold the pair the way the conflicts describe it."""
+    homes = [records.row_of[record] for record in (first, second)]
+    joined = homes[0] == homes[1]
+    same = joined == (found[0]["merged"].lower() == "true")
+    for row in found:
+        values = [row["first_value"], row["second_value"]]
+        if joined and len(records.members[homes[0]]) == 2:
+            same &= any(_same(records.rows[homes[0]][row["into_column"]], v) for v in values)
+        elif not joined:
+            same &= all(
+                len(records.members[n]) > 1 or _same(records.rows[n][row["into_column"]], v) for n, v in zip(homes, values)
+            )
+    if not same:
+        raise ValueError(
+            f"The conflicts of records {first[1]} and {second[1]} do not match the reconciled table. "
+            "Both files must come from the same merge, unedited."
+        )
+
+
 def build_review_items(
     conflicts: pd.DataFrame,
     reconciled: pd.DataFrame | None = None,
@@ -450,6 +483,8 @@ def build_review_items(
             )
         joined = n == records.row_of[second] if records.rows else head["merged"].lower() == "true"
         merged_row = records.rows[n] if records.rows and joined else {}
+        if records.rows:
+            _check_same_merge(records, first, second, found)
 
         fields = [
             {
@@ -550,12 +585,13 @@ def _digest(content: Any) -> str:
     return hashlib.sha256(json.dumps(content).encode()).hexdigest()[:12]
 
 
-def _is_stale(item: dict, decision: dict) -> bool:
+def _is_stale(item: dict, decision: dict, columns: Iterable[str] | None = None) -> bool:
     """Whether the pair is no longer the one that was decided.
 
     Without record ids the conflicting values alone do not identify a pair, so ``records`` also
     covers the rows it is in, when the reconciled table is there to tell. A field picked where the
-    records did not conflict is checked by the value it had when it was picked.
+    records did not conflict is checked by the value it had when it was picked, and by whether the
+    reconciled table still has its column.
     """
     if any(decision.get(k) and item[k] and decision[k] != item[k] for k in ("fingerprint", "records")):
         return True
@@ -563,9 +599,9 @@ def _is_stale(item: dict, decision: dict) -> bool:
         return False
     shown = {f["column"]: f for f in item["fields"] + item["context"]}
     for column, field in (decision.get("fields") or {}).items():
-        if column not in shown:
+        if columns is not None and column not in columns:
             return True
-        now = shown[column].get(field.get("choice"))
+        now = shown.get(column, {}).get(field.get("choice"))
         if field.get("choice") != "custom" and "value" in field and now is not None and not _same(now, field["value"]):
             return True
     return False
@@ -746,7 +782,7 @@ def apply_review_decisions(
         if not decision:
             continue
         validate_decision(decision)
-        if _is_stale(item, decision):
+        if _is_stale(item, decision, records.columns):
             stale += 1
         elif decision.get("action") or decision.get("comment"):
             decided.append((item, decision))
@@ -938,6 +974,7 @@ class ReviewSession:
         self.sources = load_sources(source_paths, conflicts, self.reconciled) if source_paths else None
         annotations = load_annotations(annotations_path) if annotations_path else None
         self.items = build_review_items(conflicts, self.reconciled, self.sources, annotations)
+        self._columns = None if self.reconciled is None else list(self.reconciled.columns)
         self._by_id = {item["id"]: item for item in self.items}
         self._lock = threading.RLock()
         self.load_decisions()
@@ -958,7 +995,7 @@ class ReviewSession:
         with self._lock:
             decisions = self.load_decisions()
         return {
-            pair: {**d, "stale": True} if pair in self._by_id and _is_stale(self._by_id[pair], d) else d
+            pair: {**d, "stale": True} if pair in self._by_id and _is_stale(self._by_id[pair], d, self._columns) else d
             for pair, d in decisions.items()
         }
 
@@ -983,7 +1020,7 @@ class ReviewSession:
                 if _is_stale(self._by_id[pair], change):
                     raise RefusedDecision("this page shows an earlier merge. Reload it.")
                 entry = dict(decisions.get(pair) or {})
-                if _is_stale(self._by_id[pair], entry):
+                if _is_stale(self._by_id[pair], entry, self._columns):
                     entry = {}
                 entry.update({k: change[k] for k in ("action", "fields", "comment") if k in change})
                 if not any(entry.get(k) for k in ("action", "fields", "comment")):

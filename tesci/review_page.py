@@ -90,7 +90,7 @@ function filter(){const q=$('#q').value.trim().toLowerCase(),t=$('#ftype').value
  view=items.filter(i=>(!t||i.fields.some(x=>x.conflict_type===t))&&(!s||status(i)===s)&&(!f||i.annotation?.confidence===f)&&(!q||i.text.includes(q)));
  $('#list').innerHTML=view.map((i,n)=>`<div class="item" data-id="${i.id}" data-n="${n}"><span class="st">${chip(i)}</span>${i.joined?'':'<span class="chip none">Separate</span>'}${cfChip(i.annotation?.confidence)}<b>${esc(name(i))}</b><span class="muted">${esc(i.fields.filter(x=>x.conflict_type).map(x=>x.column).join(', '))}</span></div>`).join('');
  $('#bulk').disabled=!view.length;progress()}
-function marked(a,b){if(a==null)return '<span class="muted">not known${META.hasSources?META.out?'':' without --reconciled':' without --src'}</span>';if(a==='')return '<span class="muted">(blank)</span>';
+function marked(a,b){if(a==null)return `<span class="muted">not known${META.hasSources?META.out?'':' without --reconciled':' without --src'}</span>`;if(a==='')return '<span class="muted">(blank)</span>';
  const other=new Set(String(b??'').toLowerCase().split(/\s+/));if(!String(a).toLowerCase().split(/\s+/).some(w=>other.has(w)))return esc(a);return String(a).split(/(\s+)/).map(w=>w.trim()&&!other.has(w.toLowerCase())?`<mark>${esc(w)}</mark>`:esc(w)).join('')}
 const base=(i,d)=>({keep_first:'first',keep_second:'second',custom:i.joined?undefined:'first'}[d.action]);
 function choice(i,d,f){const own=d.fields?.[f.column];if(own)return own.choice;const pair=i.pairs[f.column];
