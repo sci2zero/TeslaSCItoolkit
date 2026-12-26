@@ -308,18 +308,35 @@ def format_pair_terse(record: dict, fields: list[str], left_prefix: str, right_p
     )
 
 
-def format_conflict_card(item: dict) -> str:
+def record_number_columns(items: list[dict]) -> set[str]:
+    """Columns that hold nothing but the numeric record ids of the items."""
+    numbers, others = set(), set()
+    for item in items:
+        for side in ("first", "second"):
+            for field_ in (*item["context"], *item["fields"]):
+                value = field_[side]
+                if value is None or value == "":
+                    continue
+                is_id = value == item[f"{side}_id"] and str(value).isdigit()
+                (numbers if is_id else others).add(field_["column"])
+    return numbers - others
+
+
+def format_conflict_card(item: dict, number_columns: set[str] = frozenset()) -> str:
     """Render one item of :func:`tesci.review.build_review_items` for the model.
 
-    Ids that are plain numbers are usually row numbers. They differ in every pair, and a model reads
-    that as two different things. They are labelled, or left out if only one record has the column.
+    `number_columns`, from :func:`record_number_columns`, usually only count rows. They differ in every
+    pair, and a model reads that as two different things. They are labelled, or left out if only one
+    record has the column.
     """
-    ids = (item["first_id"], item["second_id"])
-    numbers = all(str(i).isdigit() for i in ids)
+    # The other half of a conflicting position is listed as a field even when both records agree on it.
+    agreeing = [f for f in item["fields"] if not f["conflict_type"] and f["first"] == f["second"]]
 
     lines = ["Record pair, " + ("already joined into one row." if item["joined"] else "still two separate rows.")]
     lines.append("They disagree on:")
     for field_ in item["fields"]:
+        if field_ in agreeing:
+            continue
         kind = field_["conflict_type"].replace("_", " ")
         lines.append(f"  {field_['column']}{f' ({kind})' if kind else ''}:")
         first, second = _clip_both(field_["first"], field_["second"])
@@ -327,9 +344,9 @@ def format_conflict_card(item: dict) -> str:
     if item["map"]:
         lines.append(f"The two positions are {item['map']['km']} km apart.")
     others = []
-    for field_ in item["context"]:
-        values = (field_["first"], field_["second"])
-        if numbers and values in ((ids[0], ""), (ids[0], None), ("", ids[1]), (None, ids[1])):
+    for field_ in [*agreeing, *item["context"]]:
+        is_number = field_["column"] in number_columns
+        if is_number and not (field_["first"] and field_["second"]):
             continue
         if field_["first"] is None and field_["second"] is None:
             if field_["merged"]:
@@ -337,7 +354,7 @@ def format_conflict_card(item: dict) -> str:
             continue
         first, second = _clip_both(field_["first"], field_["second"], 160)
         text = f"{first} (both)" if first == second else f"first {first}, second {second}"
-        if numbers and values == ids and first != second:
+        if is_number and first != second:
             text += " (record numbers; if they only count rows, they always differ and mean nothing)"
         others.append(f"  {field_['column']}: {text}")
     return "\n".join([*lines, *(["Other fields:", *others] if others else [])])

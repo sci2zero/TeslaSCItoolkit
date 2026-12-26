@@ -28,6 +28,7 @@ from tesci.adjudicate import (
     format_conflict_card,
     is_local,
     normalise_conflict_decision,
+    record_number_columns,
 )
 from tesci.review import build_review_items, load_annotations, read_table
 from tesci.scripts.adjudicate import adjudicate_cli
@@ -151,6 +152,19 @@ class TestCard:
         context = [{"column": "site", "first": "Cava Romita", "second": "Cava Romita"}]
         assert "site: Cava Romita (both)" in format_conflict_card(self.item(context=context))
 
+    def test_a_value_that_happens_to_equal_a_record_id_is_kept(self):
+        items = [self.item(first_id="12", second_id="13", context=[{"column": "cited", "first": "12", "second": ""}]),
+                 self.item(first_id="14", second_id="15", context=[{"column": "cited", "first": "3", "second": ""}])]
+        assert record_number_columns(items) == set()
+        assert "cited: first 12, second (missing)" in format_conflict_card(items[0], record_number_columns(items))
+
+    def test_half_of_a_position_that_agrees_is_not_shown_as_a_conflict(self):
+        fields = [{"column": "lat", "first": "45", "second": "46", "conflict_type": "geo_conflict"},
+                  {"column": "lon", "first": "10", "second": "10", "conflict_type": ""}]
+        disagree, other = format_conflict_card(self.item(fields=fields)).split("Other fields:")
+        assert "lat" in disagree and "lon" not in disagree
+        assert "lon: 10 (both)" in other
+
     def test_shows_an_id_that_is_not_a_plain_number(self):
         context = [{"column": "doi", "first": "10.1/a", "second": "10.1/b"}]
         card = format_conflict_card(self.item(first_id="10.1/a", second_id="10.1/b", context=context))
@@ -171,14 +185,17 @@ class TestCard:
 
     def test_labels_ids_that_may_only_count_rows(self):
         context = [{"column": "dateid", "first": "3716", "second": "3717"}, {"column": "lab", "first": "R-98", "second": "R-98"}]
-        card = format_conflict_card(self.item(context=context))
+        item = self.item(context=context)
+        assert record_number_columns([item]) == {"dateid"}
+        card = format_conflict_card(item, {"dateid"})
         assert "dateid: first 3716, second 3717 (record numbers; if they only count rows" in card
         assert "lab: R-98 (both)" in card
 
     def test_leaves_out_row_numbers_that_only_one_source_has(self):
         context = [{"column": "aid", "first": "3716", "second": ""}, {"column": "bid", "first": None, "second": "3717"},
                    {"column": "site", "first": "", "second": "Cava Romita"}]
-        card = format_conflict_card(self.item(context=context))
+        item = self.item(context=context)
+        card = format_conflict_card(item, record_number_columns([item]))
         assert "aid" not in card and "bid" not in card
         assert "site: first (missing), second Cava Romita" in card
 
@@ -268,11 +285,16 @@ class TestCommand:
     def test_a_stopped_runtime_leaves_earlier_suggestions_alone(self, conflicts, model):
         _triage(conflicts)
         written = (conflicts.parent / "triage.csv").read_bytes()
-        model.reachable = False
+        model.reachable, model.digest = False, ""
         result = _run("--conflicts", conflicts, "--out", conflicts.parent / "triage.csv")
         assert result.exit_code == 1
         assert "Could not reach Ollama" in result.output
         assert (conflicts.parent / "triage.csv").read_bytes() == written
+
+    def test_a_cached_run_needs_no_runtime(self, conflicts, model):
+        _triage(conflicts)
+        model.reachable = False
+        assert _triage(conflicts)["cache_hit"].all()
 
     @pytest.mark.parametrize("flag", ["--out", "--cache"])
     def test_an_input_is_not_overwritten(self, conflicts, model, flag):
@@ -426,6 +448,7 @@ class TestPairsMode:
                             (parse(dict(answer)), {"seconds": 0.1}))
         monkeypatch.setattr(OllamaRuntime, "identity", lambda self: {"model": self.model, "digest": "d1"})
         monkeypatch.setattr(OllamaRuntime, "is_cloud_model", lambda self: False)
+        monkeypatch.setattr(OllamaRuntime, "is_reachable", lambda self: True)
         pairs = tmp_path / "pairs.csv"
         pd.DataFrame({"pair_id": [7], "wos_title": ["A"], "scopus_title": ["a"]}).to_csv(pairs, index=False)
 

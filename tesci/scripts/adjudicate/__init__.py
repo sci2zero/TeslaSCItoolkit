@@ -20,6 +20,7 @@ from tesci.adjudicate import (
     is_local,
     normalise_conflict_decision,
     normalise_decision,
+    record_number_columns,
     response_schema,
 )
 from tesci.review import build_review_items, load_sources, read_table
@@ -116,9 +117,12 @@ def adjudicate_cli(pairs, conflicts, src, reconciled, out, fields, left_prefix, 
         schema = conflict_response_schema()
         version, system_prompt, parse = CONFLICT_PROMPT_VERSION, CONFLICT_SYSTEM_PROMPT, normalise_conflict_decision
         num_predict = 512
-        render = format_conflict_card
         records = _load_conflicts(conflicts, src, reconciled)
+        number_columns = record_number_columns(records)
         failed = {"suggested_action": "", "conflict_category": "", "confidence": "", "rationale": ""}
+
+        def render(record) -> str:
+            return format_conflict_card(record, number_columns)
     else:
         field_names = [f.strip() for f in fields.split(",") if f.strip()]
         schema = response_schema(field_names, terse=terse)
@@ -134,22 +138,23 @@ def adjudicate_cli(pairs, conflicts, src, reconciled, out, fields, left_prefix, 
 
     if limit:
         records = records[:limit]
-    num_ctx = 0
-    if conflicts is not None:
-        num_ctx = context_size([render(record) for record in records], system_prompt, num_predict)
+    prompts = [render(record) for record in records]
+    num_ctx = context_size(prompts, system_prompt, num_predict) if conflicts is not None else 0
     runtime = OllamaRuntime(model=model, base_url=base_url, seed=seed, terse=terse, num_predict=num_predict, num_ctx=num_ctx)
-    try:
-        if records and not allow_remote and runtime.is_cloud_model():
-            _refuse_remote(f"'{model}' is a cloud model, which Ollama runs on a hosted service.")
-    except OllamaError as e:
-        raise click.ClickException(f"Could not check the model with Ollama. Is it running? {e}") from e
-    if records and not runtime.is_reachable():
-        raise click.ClickException(f"Could not reach Ollama at {base_url}. Is it running?")
     identity = runtime.identity()
+    store = DecisionCache(cache)
+    keys = [DecisionCache.key(identity, schema, prompt, version) for prompt in prompts]
+    if any(store.get(key) is None for key in keys):
+        try:
+            if not allow_remote and runtime.is_cloud_model():
+                _refuse_remote(f"'{model}' is a cloud model, which Ollama runs on a hosted service.")
+        except OllamaError as e:
+            raise click.ClickException(f"Could not check the model with Ollama. Is it running? {e}") from e
+        if not runtime.is_reachable():
+            raise click.ClickException(f"Could not reach Ollama at {base_url}. Is it running?")
     if not identity.get("digest"):
         click.echo(f"warning: could not read a digest for '{model}'; "
                    "cache keys will not detect the model changing underneath you", err=True)
-    store = DecisionCache(cache)
     click.echo(f"{len(records)} pairs · model {identity['model']} "
                f"(digest {identity.get('digest','?')[:12]}) · cache holds {len(store)}")
 
@@ -166,9 +171,7 @@ def adjudicate_cli(pairs, conflicts, src, reconciled, out, fields, left_prefix, 
             "decided_by": ",".join(decision.get("decided_by") or []),
         }
 
-    def decide_one(record) -> dict:
-        prompt = render(record)
-        key = DecisionCache.key(identity, schema, prompt, version)
+    def decide_one(record, prompt: str, key: str) -> dict:
         entry = store.get(key)
         if entry is not None:
             decision, meta = entry["decision"], entry["meta"]
@@ -189,13 +192,13 @@ def adjudicate_cli(pairs, conflicts, src, reconciled, out, fields, left_prefix, 
         if workers > 1:
             with ThreadPoolExecutor(max_workers=workers) as pool:
                 rows = []
-                for row in pool.map(decide_one, records):
+                for row in pool.map(decide_one, records, prompts, keys):
                     rows.append(row)
                     bar.update(1)
         else:
             rows = []
-            for record in records:
-                rows.append(decide_one(record))
+            for asked in zip(records, prompts, keys):
+                rows.append(decide_one(*asked))
                 bar.update(1)
 
     result = pd.DataFrame(rows)
