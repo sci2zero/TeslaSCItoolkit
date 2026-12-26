@@ -1,6 +1,6 @@
 # Radiocarbon sample
 
-A few dates from two archaeological radiocarbon databases, for running examples 08 to 10:
+A few dates from two archaeological radiocarbon databases, for running examples 08 to 10 and 12:
 
 - `aida-sample.csv`: 14 rows from [AIDA](https://github.com/apalmisano82/AIDA), the Archive of
   Italian radiocarbon DAtes, v5 (Palmisano, Bevan, Kabelindde, Roberts & Shennan 2022,
@@ -25,6 +25,16 @@ tesci similarity merge --src examples/radiocarbon/aida-sample.csv --src examples
 
 `config-final-pairs.csv` records which AIDA row (`first_index`) was paired with which p3k14c row
 (`second_index`) and the bucket each pair landed in.
+
+Example 12 looks for dates that AIDA itself lists twice, so it takes one source:
+
+```
+cp examples/12-config-self-dedup-radiocarbon.yml .tesci/config.yml
+tesci similarity merge --src examples/radiocarbon/aida-sample.csv
+```
+
+It lists two pairs in `config-final-conflicts.csv`: `R-98`, entered with two ages, and `LTL-201A` with
+`LTL-201a`, which are different dates. The project's main [README](../../README.md) shows how to review them.
 
 ## Distance scorers
 

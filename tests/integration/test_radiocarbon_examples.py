@@ -1,4 +1,4 @@
-"""Run examples/08-10 through the CLI on the bundled radiocarbon sample."""
+"""Run examples/08-10 and 12 through the CLI on the bundled radiocarbon sample."""
 
 from __future__ import annotations
 
@@ -59,3 +59,17 @@ def test_code_variants_with_identical_measurements_are_potential(repo_root, tesc
     assert buckets["Lyon-4043 2145 / LY-4043"] == "potential"
     assert buckets["R-98 3075 / R-98"] == "no_match"
     assert buckets["R-98 3975 / R-98"] == "exact"
+
+
+def test_deduplicating_one_source_lists_rows_that_share_a_code_but_disagree(repo_root, tesci_project):
+    shutil.copy(repo_root / "examples" / "12-config-self-dedup-radiocarbon.yml", tesci_project.path("config.yml"))
+    source = repo_root / "examples" / "radiocarbon" / SAMPLE[0]
+    result = tesci_project.run("similarity", "merge", "--src", str(source))
+    assert result.exit_code == 0, result.output
+
+    labs = pd.read_csv(source).LabID
+    conflicts = pd.read_csv(tesci_project.path("config-final-conflicts.csv"))
+    pairs = conflicts[["first_index", "second_index"]].drop_duplicates()
+    assert sorted(zip(labs[pairs.first_index], labs[pairs.second_index])) == [("LTL-201A", "LTL-201a"), ("R-98", "R-98")]
+    assert not conflicts.merged.any()
+    assert len(pd.read_csv(tesci_project.path("config-final-reconciled.csv"))) == len(labs)
