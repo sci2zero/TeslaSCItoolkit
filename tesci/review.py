@@ -43,7 +43,7 @@ from rapidfuzz import utils
 
 from tesci.linkage import MAX_FULLY_COMPARED, cluster_labels, normalise_identifier
 from tesci.markup import strip_markup_text
-from tesci.reconcile import CONFLICT_COLUMNS, _as_float, _coordinates, _is_blank_cell, exact_cells
+from tesci.reconcile import CONFLICT_COLUMNS, _as_float, _coordinates, _is_blank_cell, source_cells
 from tesci.review_page import PAGE
 from tesci.scripts.context import Reader
 from tesci.similarity import haversine_km
@@ -137,7 +137,7 @@ def load_sources(
 
     def fits(tables: list[pd.DataFrame]) -> bool:
         return all(len(tables[side]) == size for side, size in sizes.items() if side < len(tables)) and (
-            _matches_conflicts([exact_cells(table) for table in tables], conflicts)
+            _matches_conflicts([source_cells(table) for table in tables], conflicts)
         )
 
     sources = [Reader(path).load().rename(columns=str.lower) for path in paths]
@@ -189,7 +189,7 @@ class _Records:
     def __init__(self, reconciled: pd.DataFrame | None, sources: list[pd.DataFrame] | None):
         self.rows: list[dict] = [] if reconciled is None else _text_rows(reconciled)
         self.columns = [c for c in (reconciled.columns if reconciled is not None else []) if not c.startswith("_tesci_")]
-        self.sources = [exact_cells(table) for table in sources or []]
+        self.sources = [source_cells(table) for table in sources or []]
         if reconciled is not None and "_tesci_review_status" in reconciled.columns:
             raise ValueError("This table has been reviewed already. Pass the *-reconciled.csv that merge wrote.")
         kinds = {row["_tesci_source"] for row in self.rows}
@@ -443,8 +443,7 @@ def build_review_items(
     missing = [c for c in CONFLICT_COLUMNS if c not in conflicts.columns]
     if missing:
         raise ValueError(f"Not a conflicts file, missing columns: {', '.join(missing)}.")
-    # The bookkeeping of an earlier merge is not data, though merge compares it like any other column.
-    rows = [row for row in _text_rows(conflicts) if not row["into_column"].startswith("_tesci_")]
+    rows = _text_rows(conflicts)
     records = _Records(reconciled, sources)
     records.name_source_columns({row["from_column"]: row["into_column"] for row in rows})
     for row in rows:
@@ -459,7 +458,7 @@ def build_review_items(
         columns = records.columns
     else:
         named = [name for names in records._names for name in names.values()]
-        columns = [c for c in dict.fromkeys(named + [row["into_column"] for row in rows]) if not c.startswith("_tesci_")]
+        columns = list(dict.fromkeys(named + [row["into_column"] for row in rows]))
     coordinates = _find_coordinates(rows, grouped, records, columns)
 
     items = []
@@ -608,12 +607,13 @@ def _is_stale(item: dict, decision: dict, columns: Iterable[str] | None = None) 
 
 
 def _with_picked_values(item: dict, fields: dict[str, dict]) -> dict[str, dict]:
+    """The fields with the value each pick stands for, so that it can be checked and replayed later."""
     shown = {f["column"]: f for f in item["fields"] + item["context"]}
-    return {
-        column: field if field["choice"] == "custom" or column not in shown
-        else {"choice": field["choice"], "value": shown[column][field["choice"]]}
-        for column, field in fields.items()
-    }
+    out = {}
+    for column, field in fields.items():
+        value = None if field["choice"] == "custom" else shown.get(column, {}).get(field["choice"])
+        out[column] = field if value is None else {"choice": field["choice"], "value": value}
+    return out
 
 
 def _fold(rows: list[dict], columns: list[str], coordinates: list[tuple[str, str]]) -> dict:
@@ -727,6 +727,9 @@ def _collect_votes(
         row = records.rows[records.row_of[pair[other == "second"]]]
         votes.prefer(columns, winner, tuple(row[c] if value(c, other) is None else value(c, other) for c in columns))
 
+    for column in [c for c in choices if c not in overrides and value(c, choices[c]["choice"]) is None]:
+        del choices[column]
+        records.incomplete.add(column)
     for lat, lon in coordinates:
         for column, partner in ((lat, lon), (lon, lat)):
             choice = choices.get(column, {}).get("choice", "custom")
@@ -1029,7 +1032,8 @@ class ReviewSession:
                     continue
                 if entry.get("fields"):
                     entry["fields"] = _with_picked_values(self._by_id[pair], entry["fields"])
-                entry.update({k: self._by_id[pair][k] for k in ("fingerprint", "records")})
+                entry["fingerprint"] = self._by_id[pair]["fingerprint"]
+                entry["records"] = self._by_id[pair]["records"] or entry.get("records", "")
                 entry["updated"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
                 decisions[pair] = saved[pair] = entry
             text = json.dumps(decisions, indent=1, ensure_ascii=False)

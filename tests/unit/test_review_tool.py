@@ -602,6 +602,33 @@ def test_a_name_two_source_columns_could_explain_is_not_guessed():
     assert table["amount"].tolist() == ["1", "1", "5"]
 
 
+def test_a_session_that_knows_less_keeps_what_a_decision_was_based_on(merged):
+    saved = _session(merged).save_decisions({"0-0": {"action": "custom", "fields": {"note": {"choice": "second"}}}})
+    less = ReviewSession(merged["conflicts"], merged["decisions"])
+    less._by_id["0-0"]["records"] = ""
+    merged["decisions"].write_text(json.dumps({"0-0": {**saved["0-0"], "records": "abc"}}), encoding="utf-8")
+    again = less.save_decisions({"0-0": {"comment": "checked", "fields": saved["0-0"]["fields"]}})["0-0"]
+    assert (again["fields"], again["records"]) == (saved["0-0"]["fields"], "abc")
+
+
+def test_a_typed_half_does_not_need_the_unknown_other_half():
+    first = pd.DataFrame({"title": ["A", "A"], "latitude": [10.0, 20.0], "longitude": [5.0, 6.0]})
+    second = pd.DataFrame({"name": ["A"], "lat": [30.0], "long": [None]})
+    pairs = [_pair(0, 0), _pair(1, 0, "potential")]
+    reconciled, conflicts, _ = reconcile_and_audit(first, second, [TITLE, GEO], pairs, column_distance)
+    items = build_review_items(conflicts, reconciled)
+    decision = {"action": "keep_second", "fields": {"latitude": {"choice": "custom", "value": "41"}}}
+    table, _ = apply_review_decisions(reconciled, items, {"1-0": decision})
+    assert table["latitude"].tolist() == ["41"]
+
+
+def test_a_reviewed_table_can_be_merged_and_reviewed_again():
+    first = pd.DataFrame({"title": ["One"], "year": [1], "_tesci_review_status": ["custom"]})
+    second = pd.DataFrame({"title": ["One"], "year": [2]})
+    reconciled, items, _ = _merge(first, second, [{**TITLE, "from_": "title"}], [_pair(0, 0)])
+    assert "_tesci_review_status" not in reconciled and len(items) == 1
+
+
 def test_the_bookkeeping_of_an_earlier_merge_is_not_reviewed():
     first = pd.DataFrame({"title": ["One"], "year": [1], "_tesci_source": ["first"], "_tesci_first_index": [4]})
     second = pd.DataFrame({"title": ["One"], "year": [2], "_tesci_source": ["cluster"], "_tesci_first_index": [7]})

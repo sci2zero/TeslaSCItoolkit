@@ -30,6 +30,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   failed request reports the reason.
 - Similarity: `*-reconciled.csv` and `*-conflicts.csv` keep whole numbers as they were, instead of
   writing 2015 as 2015.0 when another cell in the column is blank or a decimal.
+- Similarity: a source that is itself the output of a merge no longer has its `_tesci_` columns
+  compared and carried over as data.
 - Adjudicate: concurrent workers no longer lose entries from the decision cache.
 - pandas 3 compatibility:
   - a blank value in a similarity merge's reference column no longer crashes the merge;

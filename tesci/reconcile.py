@@ -162,11 +162,13 @@ CONFLICT_COLUMNS = [
 ]
 
 
-def exact_cells(table: pd.DataFrame) -> pd.DataFrame:
-    """The table with every cell as its own object, so that picking a row converts nothing.
+def source_cells(table: pd.DataFrame) -> pd.DataFrame:
+    """The data of a source, with every cell as its own object so that picking a row converts nothing.
 
-    pandas reads whole numbers next to a blank as floats. Those are turned back.
+    pandas reads whole numbers next to a blank as floats. Those are turned back. The ``_tesci_``
+    columns of an earlier merge describe that merge and are left out.
     """
+    table = table[[c for c in table.columns if not str(c).startswith("_tesci_")]]
     out = table.astype(object)
     for n in range(table.shape[1]):
         column = table.iloc[:, n]
@@ -321,7 +323,7 @@ def reconcile_and_audit(
     With ``self_dedup``, both frames are the same table and each duplicate cluster collapses
     into one row; see :func:`_reconcile_clusters`.
     """
-    df1_raw, df2_raw = exact_cells(df1_raw), exact_cells(df2_raw)
+    df1_raw, df2_raw = source_cells(df1_raw), source_cells(df2_raw)
     if self_dedup:
         return _reconcile_clusters(
             df1_raw, columns, pair_decisions, column_distance_fn, reconcile_cfg or {}, first_id_col or second_id_col
