@@ -6,6 +6,10 @@ A stand-in replaces the model, so nothing here contacts a runtime.
 from __future__ import annotations
 
 
+import json
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
 import pandas as pd
 import pytest
 from click.testing import CliRunner
@@ -18,11 +22,13 @@ from tesci.adjudicate import (
     DecisionCache,
     OllamaRuntime,
     conflict_response_schema,
+    context_size,
     format_conflict_card,
+    is_local,
     normalise_conflict_decision,
 )
 from tesci.review import build_review_items, load_annotations, read_table
-from tesci.scripts.adjudicate import _is_local, adjudicate_cli
+from tesci.scripts.adjudicate import adjudicate_cli
 
 SUGGESTION = {
     "rationale": "The ages differ by exactly 900 years, which looks like a typing mistake.",
@@ -55,25 +61,60 @@ def conflicts(tmp_path):
 
 @pytest.fixture
 def model(monkeypatch):
-    """A runtime that answers every prompt with SUGGESTION, or raises what `fail` holds."""
+    """A runtime that answers with SUGGESTION, or times out on the prompts `fail` picks."""
 
     class Model:
         def __init__(self):
             self.prompts = []
             self.fail = None
             self.digest = "d1"
+            self.reachable = True
+            self.cloud = False
 
     fake = Model()
 
     def decide(self, prompt, schema, system_prompt=None, parse=None):
         fake.prompts.append(prompt)
-        if fake.fail:
-            raise fake.fail
+        if fake.fail and fake.fail(prompt):
+            raise TimeoutError("too slow")
         return parse(dict(SUGGESTION)), {"seconds": 0.1}
 
     monkeypatch.setattr(OllamaRuntime, "decide", decide)
     monkeypatch.setattr(OllamaRuntime, "identity", lambda self: {"model": self.model, "digest": fake.digest})
+    monkeypatch.setattr(OllamaRuntime, "is_reachable", lambda self: fake.reachable)
+    monkeypatch.setattr(OllamaRuntime, "is_cloud_model", lambda self: fake.cloud)
     return fake
+
+
+@pytest.fixture
+def ollama():
+    """A small local server that stands in for Ollama and records what it is asked."""
+
+    class Ollama(HTTPServer):
+        replies = {"/api/tags": {"models": [{"name": "m", "digest": "d1"}]}, "/api/show": {}}
+        asked = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def answer(self):
+            length = int(self.headers.get("Content-Length") or 0)
+            self.server.asked.append((self.path, json.loads(self.rfile.read(length)) if length else None))
+            reply = self.server.replies.get(self.path)
+            self.send_response(200 if reply is not None else 404)
+            self.end_headers()
+            self.wfile.write(json.dumps(reply if reply is not None else {"error": "model not found"}).encode())
+
+        do_GET = do_POST = answer
+
+        def log_message(self, *args):
+            pass
+
+    server = Ollama(("127.0.0.1", 0), Handler)
+    server.replies, server.asked = dict(Ollama.replies), []
+    server.url = f"http://127.0.0.1:{server.server_port}"
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    yield server
+    server.shutdown()
+    server.server_close()
 
 
 def _run(*args):
@@ -107,6 +148,24 @@ class TestCard:
     def test_writes_a_field_both_records_share_once(self):
         context = [{"column": "site", "first": "Cava Romita", "second": "Cava Romita"}]
         assert "site: Cava Romita (both)" in format_conflict_card(self.item(context=context))
+
+    def test_shows_an_id_that_is_not_a_plain_number(self):
+        context = [{"column": "doi", "first": "10.1/a", "second": "10.1/b"}]
+        card = format_conflict_card(self.item(first_id="10.1/a", second_id="10.1/b", context=context))
+        assert "doi: first 10.1/a, second 10.1/b" in card
+
+    def test_shows_what_the_joined_row_holds_when_the_sources_were_not_given(self):
+        context = [{"column": "labid", "first": None, "second": None, "merged": "A-3951"},
+                   {"column": "site", "first": None, "second": None, "merged": ""}]
+        card = format_conflict_card(self.item(joined=True, context=context))
+        assert "labid: A-3951 (in the joined row)" in card
+        assert "site" not in card and "not known" not in card
+
+    def test_long_values_are_clipped_to_where_they_differ(self):
+        fields = [{"column": "authors", "first": "a" * 900 + "Smith", "second": "a" * 900 + "Jones", "conflict_type": ""}]
+        card = format_conflict_card(self.item(fields=fields))
+        assert "Smith" in card and "Jones" in card
+        assert len(card) < 800
 
     def test_leaves_out_row_ids_because_they_differ_in_every_pair(self):
         context = [{"column": "dateid", "first": "3716", "second": "3717"}, {"column": "lab", "first": "R-98", "second": "R-98"}]
@@ -159,14 +218,22 @@ class TestCommand:
         assert not _triage(conflicts)["cache_hit"].any()
 
     def test_a_failure_is_recorded_and_asked_again_next_time(self, conflicts, model):
-        model.fail = TimeoutError("too slow")
+        model.fail = lambda prompt: "10020" in prompt
         failed = _triage(conflicts)
-        assert failed["meta_error"].str.contains("too slow").all()
-        assert failed["suggested_action"].isna().all()
-        assert load_annotations(conflicts.parent / "triage.csv") == {}
+        assert failed["meta_error"].notna().tolist() == [False, True]
+        assert list(load_annotations(conflicts.parent / "triage.csv")) == ["0-1"]
 
         model.fail = None
-        assert (_triage(conflicts)["suggested_action"] == "unsure").all()
+        again = _triage(conflicts)
+        assert (again["suggested_action"] == "unsure").all()
+        assert again["cache_hit"].tolist() == [True, False]
+
+    def test_nothing_is_written_when_every_pair_fails(self, conflicts, model):
+        model.fail = lambda prompt: True
+        result = _run("--conflicts", conflicts, "--out", conflicts.parent / "triage.csv")
+        assert result.exit_code == 1
+        assert "too slow" in result.output
+        assert not (conflicts.parent / "triage.csv").exists()
 
     def test_the_sources_fill_in_the_fields_that_agree(self, conflicts, model):
         source = conflicts.parent / "aida.csv"
@@ -188,6 +255,24 @@ class TestCommand:
         pd.read_csv(conflicts).iloc[:0].to_csv(conflicts, index=False)
         assert _triage(conflicts).empty
         assert load_annotations(conflicts.parent / "triage.csv") == {}
+
+    def test_a_stopped_runtime_leaves_earlier_suggestions_alone(self, conflicts, model):
+        _triage(conflicts)
+        written = (conflicts.parent / "triage.csv").read_bytes()
+        model.reachable = False
+        result = _run("--conflicts", conflicts, "--out", conflicts.parent / "triage.csv")
+        assert result.exit_code == 1
+        assert "Could not reach Ollama" in result.output
+        assert (conflicts.parent / "triage.csv").read_bytes() == written
+
+    @pytest.mark.parametrize("flag", ["--out", "--cache"])
+    def test_an_input_is_not_overwritten(self, conflicts, model, flag):
+        written = conflicts.read_bytes()
+        paths = {"--out": conflicts.parent / "out.csv", flag: conflicts}
+        result = _run("--conflicts", conflicts, *[x for pair in paths.items() for x in pair])
+        assert result.exit_code == 2
+        assert "would overwrite" in result.output
+        assert conflicts.read_bytes() == written and not model.prompts
 
     def test_a_file_that_is_not_a_conflicts_table_is_refused(self, tmp_path, model):
         path = tmp_path / "other.csv"
@@ -220,14 +305,14 @@ class TestOptions:
 class TestLicensingGuard:
     @pytest.mark.parametrize("url", ["http://localhost:11434", "http://127.0.0.1:1", "http://[::1]:11434", "http://LOCALHOST"])
     def test_a_local_address_is_accepted(self, url):
-        assert _is_local(url)
+        assert is_local(url)
 
     @pytest.mark.parametrize("url", [
         "https://api.example.com/v1", "http://localhost:x@evil.example/", "http://localhost.evil.example",
         "http://evil.example/localhost", "localhost:11434", "http://[::1", "",
     ])
     def test_anything_else_counts_as_remote(self, url):
-        assert not _is_local(url)
+        assert not is_local(url)
 
     @pytest.mark.parametrize("mode", ["--pairs", "--conflicts"])
     def test_a_remote_runtime_is_refused_before_any_record_is_sent(self, conflicts, model, mode):
@@ -237,9 +322,63 @@ class TestLicensingGuard:
         assert "--allow-remote" in result.output
         assert not model.prompts and not out.exists()
 
+    @pytest.mark.parametrize("mode", ["--pairs", "--conflicts"])
+    def test_a_cloud_model_is_refused_although_the_address_is_local(self, conflicts, model, mode):
+        model.cloud = True
+        result = _run(mode, conflicts, "--out", conflicts.parent / "out.csv")
+        assert result.exit_code == 2
+        assert "cloud model" in result.output
+        assert not model.prompts
+
+    @pytest.mark.parametrize("name", ["gpt-oss:120b-cloud", "glm-4.6:cloud"])
+    def test_a_cloud_model_is_known_by_its_name(self, name):
+        assert OllamaRuntime(model=name, base_url="http://localhost:1").is_cloud_model()
+
+    @pytest.mark.parametrize("path, reply, cloud", [
+        ("/api/show", {"details": {}}, False),
+        ("/api/show", {"remote_host": "https://ollama.com:443"}, True),
+        ("/api/tags", {"models": [{"name": "m", "digest": "d1", "remote_model": "gpt-oss:120b"}]}, True),
+        ("/api/tags", {"models": [{"name": "other", "remote_model": "gpt-oss:120b"}]}, False),
+    ])
+    def test_a_renamed_cloud_model_is_known_by_what_ollama_says_about_it(self, ollama, path, reply, cloud):
+        ollama.replies[path] = reply
+        assert OllamaRuntime(model="m", base_url=ollama.url).is_cloud_model() == cloud
+
+    def test_proxy_settings_are_ignored_for_a_local_runtime(self, ollama, monkeypatch):
+        monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:1")
+        monkeypatch.setenv("http_proxy", "http://127.0.0.1:1")
+        monkeypatch.delenv("NO_PROXY", raising=False)
+        monkeypatch.delenv("no_proxy", raising=False)
+        assert OllamaRuntime(model="m", base_url=ollama.url).identity()["digest"] == "d1"
+
     def test_allow_remote_lets_it_through(self, conflicts, model):
         _triage(conflicts, "--base-url", "https://api.example.com", "--allow-remote")
         assert model.prompts
+
+
+class TestRuntime:
+    def chat(self, ollama, **reply):
+        ollama.replies["/api/chat"] = {"message": {"content": json.dumps(SUGGESTION)}, **reply}
+        runtime = OllamaRuntime(model="m", base_url=ollama.url, num_ctx=8192)
+        return runtime.decide("card", conflict_response_schema(), "system", normalise_conflict_decision)
+
+    def test_a_prompt_that_does_not_fit_is_an_error_instead_of_being_cut(self, ollama):
+        assert self.chat(ollama)[0] == SUGGESTION
+        body = ollama.asked[-1][1]
+        assert body["truncate"] is False
+        assert body["options"]["num_ctx"] == 8192
+
+    def test_an_answer_that_was_cut_off_says_so(self, ollama):
+        with pytest.raises(ValueError, match="cut off after 512 tokens"):
+            self.chat(ollama, done_reason="length", eval_count=512)
+
+    def test_an_error_carries_what_the_runtime_said(self, ollama):
+        with pytest.raises(RuntimeError, match="404.*model not found"):
+            OllamaRuntime(model="m", base_url=ollama.url).decide("card", {}, "system")
+
+    @pytest.mark.parametrize("length, size", [(0, 4096), (7000, 4096), (8000, 8192), (25_000, 16384), (10**6, 32768)])
+    def test_the_context_window_grows_with_the_longest_prompt(self, length, size):
+        assert context_size(["x", "x" * length], "", 512) == size
 
 
 class TestPairsMode:
@@ -248,6 +387,7 @@ class TestPairsMode:
         monkeypatch.setattr(OllamaRuntime, "decide", lambda self, prompt, schema, system_prompt=None, parse=None:
                             (parse(dict(answer)), {"seconds": 0.1}))
         monkeypatch.setattr(OllamaRuntime, "identity", lambda self: {"model": self.model, "digest": "d1"})
+        monkeypatch.setattr(OllamaRuntime, "is_cloud_model", lambda self: False)
         pairs = tmp_path / "pairs.csv"
         pd.DataFrame({"pair_id": [7], "wos_title": ["A"], "scopus_title": ["a"]}).to_csv(pairs, index=False)
 

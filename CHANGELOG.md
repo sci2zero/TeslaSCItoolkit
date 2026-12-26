@@ -36,6 +36,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Similarity: a source that is itself the output of a merge no longer has its `_tesci_` columns
   compared and carried over as data.
 - Adjudicate: a remote address that contains a local host name no longer counts as local.
+- Adjudicate: Ollama cloud models are refused without `--allow-remote`, since a local Ollama passes
+  their prompts on to a hosted service.
+- Adjudicate: proxy settings no longer apply to a local runtime.
+- Adjudicate: `--out` and `--cache` can no longer overwrite an input file.
 - Adjudicate: concurrent workers no longer lose entries from the decision cache.
 - pandas 3 compatibility:
   - a blank value in a similarity merge's reference column no longer crashes the merge;

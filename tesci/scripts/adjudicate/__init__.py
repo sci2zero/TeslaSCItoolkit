@@ -1,6 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from urllib.parse import urlsplit
 
 import click
 import pandas as pd
@@ -13,9 +12,11 @@ from tesci.adjudicate import (
     DecisionCache,
     OllamaRuntime,
     conflict_response_schema,
+    context_size,
     format_conflict_card,
     format_pair,
     format_pair_terse,
+    is_local,
     normalise_conflict_decision,
     normalise_decision,
     response_schema,
@@ -23,16 +24,8 @@ from tesci.adjudicate import (
 from tesci.review import build_review_items, load_sources, read_table
 
 DEFAULT_FIELDS = "title,authors,year,doi,source_title,doc_type"
-LOCAL_HOSTS = ("localhost", "127.0.0.1", "::1", "0.0.0.0")
 ONLY_WITH_PAIRS = {"fields": "--fields", "left_prefix": "--left-prefix", "right_prefix": "--right-prefix", "terse": "--terse"}
 ONLY_WITH_CONFLICTS = {"src": "--src", "reconciled": "--reconciled"}
-
-
-def _is_local(base_url: str) -> bool:
-    try:
-        return urlsplit(base_url).hostname in LOCAL_HOSTS
-    except ValueError:
-        return False
 
 
 def _refuse_options(names: dict[str, str], needed: str) -> None:
@@ -40,6 +33,15 @@ def _refuse_options(names: dict[str, str], needed: str) -> None:
     given = [flag for name, flag in names.items() if context.get_parameter_source(name) == ParameterSource.COMMANDLINE]
     if given:
         raise click.UsageError(f"{', '.join(given)} can only be used with {needed}.")
+
+
+def _refuse_overwriting(out: Path, cache: Path, inputs: list[Path | None]) -> None:
+    given = {p.resolve() for p in inputs if p is not None}
+    for flag, path in (("--out", out), ("--cache", cache)):
+        if path.resolve() in given:
+            raise click.UsageError(f"{flag} would overwrite '{path}', which is one of the inputs.")
+    if out.resolve() == cache.resolve():
+        raise click.UsageError("--out and --cache must be different files.")
 
 
 def _load_conflicts(path: Path, src: tuple[Path, ...], reconciled: Path | None) -> list[dict]:
@@ -83,7 +85,7 @@ def _load_conflicts(path: Path, src: tuple[Path, ...], reconciled: Path | None) 
               help="Concurrent requests to the runtime. Raises throughput on a multi-core "
                    "host; per-request latency is unchanged.")
 @click.option("--allow-remote", is_flag=True, default=False,
-              help="Permit a non-local base URL. Licensed records must not leave the machine.")
+              help="Permit a non-local base URL or an Ollama cloud model. Licensed records must not leave the machine.")
 @click.command(name="adjudicate")
 def adjudicate_cli(pairs, conflicts, src, reconciled, out, fields, left_prefix, right_prefix, model,
                    base_url, seed, cache, limit, terse, workers, allow_remote):
@@ -94,9 +96,16 @@ def adjudicate_cli(pairs, conflicts, src, reconciled, out, fields, left_prefix, 
         _refuse_options(ONLY_WITH_CONFLICTS, "--conflicts")
     else:
         _refuse_options(ONLY_WITH_PAIRS, "--pairs")
-    if not _is_local(base_url) and not allow_remote:
+    cache = cache or out.with_suffix(".cache.jsonl")
+    _refuse_overwriting(out, cache, [pairs, conflicts, reconciled, *src])
+    remote = None
+    if not is_local(base_url):
+        remote = f"'{base_url}' is not a local runtime."
+    elif OllamaRuntime(model=model, base_url=base_url).is_cloud_model():
+        remote = f"'{model}' is a cloud model, which Ollama runs on a hosted service."
+    if remote and not allow_remote:
         raise click.UsageError(
-            f"'{base_url}' is not a local runtime. Web of Science and Scopus licences do not "
+            f"{remote} Web of Science and Scopus licences do not "
             "permit processing licensed content through hosted AI services. Pass --allow-remote "
             "only for data you are certain may leave this machine."
         )
@@ -104,7 +113,7 @@ def adjudicate_cli(pairs, conflicts, src, reconciled, out, fields, left_prefix, 
     if conflicts is not None:
         schema = conflict_response_schema()
         version, system_prompt, parse = CONFLICT_PROMPT_VERSION, CONFLICT_SYSTEM_PROMPT, normalise_conflict_decision
-        num_predict = 256
+        num_predict = 512
         render = format_conflict_card
         records = _load_conflicts(conflicts, src, reconciled)
         failed = {"suggested_action": "", "conflict_category": "", "confidence": "", "rationale": ""}
@@ -123,12 +132,17 @@ def adjudicate_cli(pairs, conflicts, src, reconciled, out, fields, left_prefix, 
 
     if limit:
         records = records[:limit]
-    runtime = OllamaRuntime(model=model, base_url=base_url, seed=seed, terse=terse, num_predict=num_predict)
+    num_ctx = 0
+    if conflicts is not None:
+        num_ctx = context_size([render(record) for record in records], system_prompt, num_predict)
+    runtime = OllamaRuntime(model=model, base_url=base_url, seed=seed, terse=terse, num_predict=num_predict, num_ctx=num_ctx)
+    if conflicts is not None and records and not runtime.is_reachable():
+        raise click.ClickException(f"Could not reach Ollama at {base_url}. Is it running?")
     identity = runtime.identity()
     if not identity.get("digest"):
         click.echo(f"warning: could not read a digest for '{model}'; "
                    "cache keys will not detect the model changing underneath you", err=True)
-    store = DecisionCache(cache or out.with_suffix(".cache.jsonl"))
+    store = DecisionCache(cache)
     click.echo(f"{len(records)} pairs · model {identity['model']} "
                f"(digest {identity.get('digest','?')[:12]}) · cache holds {len(store)}")
 
@@ -183,9 +197,11 @@ def adjudicate_cli(pairs, conflicts, src, reconciled, out, fields, left_prefix, 
         pd.DataFrame(columns=["id", *failed]).to_csv(out, index=False)
         click.echo(f"\nnothing to decide; wrote {out}")
         return
-    result.to_csv(out, index=False)
-
     errors = result["meta_error"].notna() if "meta_error" in result else pd.Series(False, index=result.index)
+    if conflicts is not None and errors.all():
+        raise click.ClickException(f"The model answered for none of the pairs, so nothing was written. "
+                                   f"First failure: {result['meta_error'].iloc[0]}")
+    result.to_csv(out, index=False)
     click.echo(f"\ncache hits {int(result['cache_hit'].sum())}/{len(result)}   failures {int(errors.sum())}")
     if errors.any():
         click.echo(f"first failure: {result.loc[errors, 'meta_error'].iloc[0]}", err=True)
