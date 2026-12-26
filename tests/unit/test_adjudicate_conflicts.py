@@ -291,7 +291,7 @@ class TestCommand:
         assert "Could not reach Ollama" in result.output
         assert (conflicts.parent / "triage.csv").read_bytes() == written
 
-    def test_a_cached_run_needs_no_runtime(self, conflicts, model):
+    def test_a_fully_cached_run_does_not_check_the_model_again(self, conflicts, model):
         _triage(conflicts)
         model.reachable = False
         assert _triage(conflicts)["cache_hit"].all()
@@ -435,6 +435,10 @@ class TestRuntime:
     def test_an_error_carries_what_the_runtime_said(self, ollama):
         with pytest.raises(OllamaError, match="404.*model not found"):
             OllamaRuntime(model="m", base_url=ollama.url).decide("card", {}, "system")
+
+    def test_numbers_need_more_of_the_context_window_than_words(self):
+        assert context_size(["a" * 5000], "", 512) == 4096
+        assert context_size(["7" * 5000], "", 512) == 8192
 
     @pytest.mark.parametrize("length, size", [(0, 4096), (7000, 4096), (8000, 8192), (25_000, 16384), (10**6, 32768)])
     def test_the_context_window_grows_with_the_longest_prompt(self, length, size):

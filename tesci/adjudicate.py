@@ -95,10 +95,18 @@ def is_local(base_url: str) -> bool:
 
 
 def context_size(prompts: list[str], system_prompt: str, num_predict: int) -> int:
-    """Context window that holds the longest prompt, counting two bytes a token to be safe."""
-    longest = max((len(p.encode()) for p in prompts), default=0) + len(system_prompt.encode())
+    """Context window that holds the longest prompt, estimated on the safe side.
+
+    Digits and punctuation count as a token each, as they do for qwen, and letters as one per two bytes.
+    """
+
+    def tokens(text: str) -> int:
+        letters = "".join(filter(str.isalpha, text))
+        return len(text) - len(letters) + len(letters.encode()) // 2
+
+    needed = max(map(tokens, prompts), default=0) + tokens(system_prompt) + num_predict
     size = 4096
-    while size < longest // 2 + num_predict and size < 32768:
+    while size < needed and size < 32768:
         size *= 2
     return size
 

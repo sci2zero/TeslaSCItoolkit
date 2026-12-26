@@ -68,8 +68,9 @@ where PATH and DIR refer to relative or absolute filesystem paths and directorie
 ### Finding duplicates and settling conflicts
 
 Merging works in two steps. The first finds the records that describe the same thing. The second
-combines them without losing data: blanks are filled from the other record, and every disagreement
-is written to a file for you to review. This example uses the bundled
+combines them: blanks are filled from the other record, and values that disagree are written to a
+file for you to review. Differences in case and punctuation are only listed if you set
+`include_formatting_conflicts: yes`. This example uses the bundled
 [radiocarbon sample](examples/radiocarbon/README.md) and the settings in
 [example 12](examples/12-config-self-dedup-radiocarbon.yml), which look for duplicates within one database:
 

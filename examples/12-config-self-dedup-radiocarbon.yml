@@ -31,5 +31,7 @@ join:
       reconcile:
         enabled: yes
         prefer: most_complete
+        # AIDA has different dates whose codes differ only in case, such as LTL-201A and LTL-201a.
+        include_formatting_conflicts: yes
 data:
   dest: merged.xlsx
