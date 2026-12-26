@@ -1,6 +1,7 @@
 import json
 from pathlib import Path
 import click
+import tesci.review as review_tool
 import tesci.similarity as similarity
 
 
@@ -99,6 +100,83 @@ def train(src, out, active_band_size, labels_path, top_k, l2_penalty):
         l2_penalty=l2_penalty,
     )
     click.echo(json.dumps(summary, indent=2))
+
+
+@click.option(
+    "-c",
+    "--conflicts",
+    required=True,
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    help="The *-conflicts.csv written by merge",
+)
+@click.option(
+    "-s",
+    "--src",
+    multiple=True,
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    help="Data sources the merge was run on, in the same order. Shows every field of a record, "
+    "and restores the original values when a joined row is split",
+)
+@click.option(
+    "-r",
+    "--reconciled",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    default=None,
+    help="The *-reconciled.csv from the same merge. Needed to export a reviewed table",
+)
+@click.option(
+    "-a",
+    "--annotations",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    default=None,
+    help="CSV or JSON of suggestions to show next to the conflicts",
+)
+@click.option(
+    "--decisions",
+    type=click.Path(dir_okay=False, path_type=Path),
+    default=None,
+    help="Where decisions are kept [default: <conflicts>-decisions.json]",
+)
+@click.option(
+    "-o",
+    "--out",
+    type=click.Path(dir_okay=False, path_type=Path),
+    default=None,
+    help="Where to write the reviewed table [default: <reconciled>-reviewed.csv]",
+)
+@click.option("--port", type=click.IntRange(0, 65535), default=review_tool.DEFAULT_PORT, show_default=True)
+@click.option("--no-browser", is_flag=True, default=False, help="Do not open a browser window")
+@click.option(
+    "--apply-only",
+    is_flag=True,
+    default=False,
+    help="Write the reviewed table from saved decisions and exit, without starting the server",
+)
+@similarity_cli.command()
+def review(conflicts, src, reconciled, annotations, decisions, out, port, no_browser, apply_only):
+    """Decide the conflicts of a merge in a browser, and write the reviewed table."""
+    if len(src) > 2:
+        raise click.UsageError("Provide the one or two sources the merge was run on.")
+    if (apply_only or out) and reconciled is None:
+        raise click.UsageError("--reconciled is needed to write a reviewed table.")
+    decisions = decisions or conflicts.with_name(f"{conflicts.stem}-decisions.json")
+    if apply_only and not decisions.exists():
+        raise click.UsageError(f"There are no decisions at {decisions}.")
+    if reconciled is not None:
+        out = out or reconciled.with_name(f"{reconciled.stem}-reviewed.csv")
+        inputs = [conflicts, reconciled, decisions, *src, *([annotations] if annotations else [])]
+        if out.resolve() in {path.resolve() for path in inputs}:
+            raise click.UsageError(f"--out would overwrite {out}, which this review reads.")
+        if out.suffix.lower() != ".csv":
+            raise click.UsageError("--out must be a .csv file.")
+    try:
+        session = review_tool.ReviewSession(conflicts, decisions, src, reconciled, annotations, out)
+        if apply_only:
+            click.echo(json.dumps(session.export(), indent=2))
+            return
+        review_tool.serve(session, port, open_browser=not no_browser)
+    except (ValueError, OSError) as e:
+        raise click.ClickException(str(e)) from e
 
 
 @similarity_cli.command()

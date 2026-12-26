@@ -34,6 +34,7 @@ logger = logging.getLogger(__name__)
 
 PREFER_MODES = ("first", "second", "most_complete")
 FIELD_RULES = ("first", "second", "max", "min")
+BOOKKEEPING = "_tesci_"
 
 
 def _is_blank_cell(value: Any) -> bool:
@@ -160,6 +161,43 @@ CONFLICT_COLUMNS = [
     "into_column", "from_column", "first_value", "second_value",
     "conflict_type", "similarity_or_distance",
 ]
+
+
+def source_cells(table: pd.DataFrame) -> pd.DataFrame:
+    """The data of a source, with every cell as its own object so that picking a row converts nothing.
+
+    pandas reads whole numbers next to a blank as floats. Those are turned back. The ``_tesci_``
+    columns of an earlier merge describe that merge and are left out.
+    """
+    table = table[[c for c in table.columns if not str(c).startswith(BOOKKEEPING)]]
+    out = table.astype(object)
+    for n in range(table.shape[1]):
+        column = table.iloc[:, n]
+        if pd.api.types.is_float_dtype(column.dtype) and column.isna().any():
+            filled = column.dropna()
+            # Beyond 2^53 a float no longer holds every whole number, so its digits cannot be trusted.
+            if len(filled) and (filled.abs() < 2**53).all() and (filled == filled.round()).all():
+                out.isetitem(n, pd.Series([None if pd.isna(v) else int(v) for v in column], index=table.index, dtype=object))
+    return out
+
+
+def _record_ids(table: pd.DataFrame, column: str | None) -> list[Any] | None:
+    if column is None or column not in table.columns:
+        return None
+    return source_cells(table[[column]].rename(columns={column: "id"}))["id"].tolist()
+
+
+def _as_written(rows: list[dict], columns: list[str] | None = None) -> pd.DataFrame:
+    """A table whose cells keep the type they had in the source.
+
+    Left to itself, pandas turns whole numbers next to a blank or a decimal into floats, which
+    writes 2015 as 2015.0 and loses the last digits of a long number.
+    """
+    table = pd.DataFrame(rows, columns=columns, dtype=object)
+    for name in table.columns:
+        if pd.api.types.infer_dtype(table[name], skipna=True) == "datetime":
+            table[name] = table[name].infer_objects()
+    return table
 
 
 def _audit_columns(
@@ -293,9 +331,16 @@ def reconcile_and_audit(
     With ``self_dedup``, both frames are the same table and each duplicate cluster collapses
     into one row; see :func:`_reconcile_clusters`.
     """
+    named = [name for pair in _column_mapping_from_to_into(columns).items() for name in pair]
+    reserved = sorted({name for name in named if name.startswith(BOOKKEEPING)})
+    if reserved:
+        raise ValueError(f"Columns that merge itself writes cannot be compared: {', '.join(reserved)}. Rename them first.")
+    first_ids, second_ids = _record_ids(df1_raw, first_id_col), _record_ids(df2_raw, second_id_col)
+    df1_raw, df2_raw = source_cells(df1_raw), source_cells(df2_raw)
     if self_dedup:
         return _reconcile_clusters(
-            df1_raw, columns, pair_decisions, column_distance_fn, reconcile_cfg or {}, first_id_col or second_id_col
+            df1_raw, columns, pair_decisions, column_distance_fn, reconcile_cfg or {},
+            first_id_col or second_id_col, first_ids or second_ids,
         )
 
     cfg = reconcile_cfg or {}
@@ -357,6 +402,8 @@ def reconcile_and_audit(
         r2 = df2_raw.iloc[p2]
         r2_mapped = r2.rename(second_names)
         match_score = dec.get("match_probability", dec.get("reference_score"))
+        first_id = first_ids[p1] if first_ids else dec.get("first_id")
+        second_id = second_ids[p2] if second_ids else dec.get("second_id")
 
         pair_conflict_count = 0
         if should_audit:
@@ -376,8 +423,8 @@ def reconcile_and_audit(
                         "match_score": match_score,
                         "first_index": p1,
                         "second_index": p2,
-                        "first_id": dec.get("first_id"),
-                        "second_id": dec.get("second_id"),
+                        "first_id": first_id,
+                        "second_id": second_id,
                         **conflict,
                     }
                 )
@@ -411,8 +458,8 @@ def reconcile_and_audit(
                 out_row[lat], out_row[lon] = _coordinates(rows, lat, lon)
 
             out_row["_tesci_source"] = "both"
-            out_row["_tesci_first_id"] = dec.get("first_id")
-            out_row["_tesci_second_id"] = dec.get("second_id")
+            out_row["_tesci_first_id"] = first_id
+            out_row["_tesci_second_id"] = second_id
             out_row["_tesci_first_index"] = p1
             out_row["_tesci_second_index"] = p2
             out_row["_tesci_match_score"] = match_score
@@ -426,7 +473,7 @@ def reconcile_and_audit(
         r1 = df1_raw.iloc[p1]
         out_row = {col_name: (None if _is_blank_cell(r1.get(col_name)) else r1.get(col_name)) for col_name in target_cols}
         out_row["_tesci_source"] = "first"
-        out_row["_tesci_first_id"] = r1.get(first_id_col) if first_id_col else None
+        out_row["_tesci_first_id"] = first_ids[p1] if first_ids else None
         out_row["_tesci_second_id"] = None
         out_row["_tesci_first_index"] = p1
         out_row["_tesci_second_index"] = None
@@ -448,15 +495,15 @@ def reconcile_and_audit(
                 out_row[col_name] = None
         out_row["_tesci_source"] = "second"
         out_row["_tesci_first_id"] = None
-        out_row["_tesci_second_id"] = r2.get(second_id_col) if second_id_col else None
+        out_row["_tesci_second_id"] = second_ids[p2] if second_ids else None
         out_row["_tesci_first_index"] = None
         out_row["_tesci_second_index"] = p2
         out_row["_tesci_match_score"] = None
         out_row["_tesci_conflict_count"] = 0
         reconciled_rows.append(out_row)
 
-    conflicts_df = pd.DataFrame(conflicts, columns=CONFLICT_COLUMNS)
-    reconciled_df = pd.DataFrame(reconciled_rows)
+    conflicts_df = _as_written(conflicts, CONFLICT_COLUMNS)
+    reconciled_df = _as_written(reconciled_rows)
     for col_name in ("_tesci_first_index", "_tesci_second_index"):
         if col_name in reconciled_df.columns:
             reconciled_df[col_name] = reconciled_df[col_name].astype("Int64")
@@ -494,6 +541,7 @@ def _reconcile_clusters(
     column_distance_fn,
     cfg: dict,
     id_col: str | None,
+    ids: list[Any] | None,
 ) -> tuple[pd.DataFrame, pd.DataFrame, dict]:
     """Collapse each duplicate cluster of one table into a row, and keep every other row once.
 
@@ -507,8 +555,6 @@ def _reconcile_clusters(
     include_potential = bool(cfg.get("include_potential_conflicts", True))
     include_formatting = bool(cfg.get("include_formatting_conflicts", False))
     _check_field_rules(rules, df.columns)
-    if id_col not in df.columns:
-        id_col = None
     spec_by_column = {col["into_"].lower(): col for col in columns}
     geo_by_longitude = _geo_by_longitude(columns)
     # Every row has its own record id, so comparing them would report every pair as a conflict.
@@ -527,7 +573,7 @@ def _reconcile_clusters(
     row_at = lru_cache(maxsize=None)(lambda pos: df.iloc[pos])
 
     def id_of(pos: int) -> Any:
-        return values_by_column[id_col][pos] if id_col else None
+        return ids[pos] if ids else None
 
     conflicts: list[dict] = []
     conflict_counts: dict[int, int] = {}
@@ -612,15 +658,15 @@ def _reconcile_clusters(
         scores = scores_by_cluster.get(root, [])
         out_row["_tesci_source"] = "cluster" if others else "first"
         out_row["_tesci_first_id"] = id_of(ordered[0])
-        out_row["_tesci_second_id"] = ";".join(str(id_of(pos)) for pos in others) if id_col and others else None
+        out_row["_tesci_second_id"] = ";".join("" if _is_blank_cell(id_of(pos)) else str(id_of(pos)) for pos in others) if ids and others else None
         out_row["_tesci_first_index"] = ordered[0]
         out_row["_tesci_second_index"] = ";".join(str(pos) for pos in others) or None
         out_row["_tesci_match_score"] = min(scores) if scores else None
         out_row["_tesci_conflict_count"] = conflict_counts.get(root, 0)
         rows.append(out_row)
 
-    reconciled_df = pd.DataFrame(rows)
-    conflicts_df = pd.DataFrame(conflicts, columns=CONFLICT_COLUMNS)
+    reconciled_df = _as_written(rows)
+    conflicts_df = _as_written(conflicts, CONFLICT_COLUMNS)
     collapsed = [members for members in clusters.values() if len(members) > 1]
     summary = {
         "reconciled_total_rows": len(reconciled_df),

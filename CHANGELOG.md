@@ -18,6 +18,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `*-conflicts.csv`.
 - Similarity: `preprocess.strip_tags` removes HTML, XML and MathML markup, and
   `preprocess.remove` deletes literal text.
+- Similarity: `tesci similarity review` shows the conflicts of a merge in a browser, one card per
+  pair of records, and applies the decisions to the reconciled table. `--apply-only` replays saved
+  decisions without the browser.
 
 ## Fixed
 
@@ -25,6 +28,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `"https://doi.org/": ""` now works. Other replacements still apply to whole values only.
 - Download: OpenAlex results are requested in a stable order, repeated work ids are dropped, and a
   failed request reports the reason.
+- Similarity: `*-reconciled.csv` and `*-conflicts.csv` keep whole numbers as they were, instead of
+  writing 2015 as 2015.0 when another cell in the column is blank or a decimal.
+- Similarity: a source that is itself the output of a merge no longer has its `_tesci_` columns
+  compared and carried over as data.
 - Adjudicate: concurrent workers no longer lose entries from the decision cache.
 - pandas 3 compatibility:
   - a blank value in a similarity merge's reference column no longer crashes the merge;
