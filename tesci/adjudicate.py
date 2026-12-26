@@ -19,6 +19,7 @@ in a paper can be re-checked years later without re-running inference.
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import os
 import threading
@@ -170,6 +171,12 @@ def normalise_decision(raw: dict) -> dict:
     }
 
 
+class OllamaError(RuntimeError):
+    def __init__(self, message: str, status: int | None = None):
+        super().__init__(message)
+        self.status = status
+
+
 @dataclass
 class OllamaRuntime:
     """Local Ollama. `think=False` keeps short-form models from emitting reasoning."""
@@ -196,9 +203,15 @@ class OllamaRuntime:
         handlers = [urllib.request.ProxyHandler({})] if is_local(self.base_url) else []
         try:
             with urllib.request.build_opener(*handlers).open(request, timeout=timeout) as r:
-                return json.loads(r.read())
+                reply = json.loads(r.read())
         except urllib.error.HTTPError as e:
-            raise RuntimeError(f"HTTP {e.code} from {self.base_url}: {e.read(500).decode(errors='replace')}") from e
+            text = e.read(500).decode(errors="replace")
+            raise OllamaError(f"HTTP {e.code} from {self.base_url}: {text}", e.code) from e
+        except (OSError, http.client.HTTPException, ValueError) as e:
+            raise OllamaError(f"no usable answer from {self.base_url}: {type(e).__name__}: {e}") from e
+        if not isinstance(reply, dict):
+            raise OllamaError(f"{self.base_url} answered, but not the way Ollama does")
+        return reply
 
     def _models(self) -> list[dict]:
         if self._listing is None:
@@ -208,28 +221,33 @@ class OllamaRuntime:
     def is_reachable(self) -> bool:
         try:
             self._models()
-        except (OSError, ValueError, RuntimeError):
-            return False
+        except OllamaError as e:
+            return e.status is not None
         return True
 
     def identity(self) -> dict:
         """Model name plus digest, so a silently re-pulled model invalidates the cache."""
-        listed = self._models() if self.is_reachable() else []
+        try:
+            listed = self._models()
+        except OllamaError:
+            listed = []
         digest = next((m.get("digest", "") for m in listed if m.get("name") == self.model), "")
         return {"runtime": "ollama", "model": self.model, "digest": digest}
 
     def is_cloud_model(self) -> bool:
-        """Whether a local Ollama would pass the prompts of this model on to a hosted service."""
+        """Whether a local Ollama would pass the prompts of this model on to a hosted service.
+
+        Raises OllamaError when Ollama does not say, so that the caller can refuse to go on.
+        """
         name = self.model.lower()
         if name.endswith((":cloud", "-cloud")):
             return True
-        if not self.is_reachable():
-            return False
         described = [m for m in self._models() if m.get("name") in (self.model, f"{self.model}:latest")]
         try:
             described.append(self._request("/api/show", {"model": self.model}))
-        except (OSError, ValueError, RuntimeError):
-            pass
+        except OllamaError as e:
+            if e.status != 404:
+                raise
         return any(m.get("remote_host") or m.get("remote_model") for m in described)
 
     def decide(
@@ -293,13 +311,11 @@ def format_pair_terse(record: dict, fields: list[str], left_prefix: str, right_p
 def format_conflict_card(item: dict) -> str:
     """Render one item of :func:`tesci.review.build_review_items` for the model.
 
-    Row numbers are left out. They differ in every pair, and a model reads that as two different
-    things. An id that is not a plain number, such as a DOI, is shown.
+    Ids that are plain numbers are usually row numbers. They differ in every pair, and a model reads
+    that as two different things. They are labelled, or left out if only one record has the column.
     """
-
-    def is_row_number(f: dict) -> bool:
-        ids = (item["first_id"], item["second_id"])
-        return (f["first"], f["second"]) == ids and ids[0] != ids[1] and all(str(i).isdigit() for i in ids)
+    ids = (item["first_id"], item["second_id"])
+    numbers = all(str(i).isdigit() for i in ids)
 
     lines = ["Record pair, " + ("already joined into one row." if item["joined"] else "still two separate rows.")]
     lines.append("They disagree on:")
@@ -312,14 +328,18 @@ def format_conflict_card(item: dict) -> str:
         lines.append(f"The two positions are {item['map']['km']} km apart.")
     others = []
     for field_ in item["context"]:
-        if is_row_number(field_):
+        values = (field_["first"], field_["second"])
+        if numbers and values in ((ids[0], ""), (ids[0], None), ("", ids[1]), (None, ids[1])):
             continue
         if field_["first"] is None and field_["second"] is None:
             if field_["merged"]:
                 others.append(f"  {field_['column']}: {_clip(field_['merged'], 160)} (in the joined row)")
             continue
         first, second = _clip_both(field_["first"], field_["second"], 160)
-        others.append(f"  {field_['column']}: " + (f"{first} (both)" if first == second else f"first {first}, second {second}"))
+        text = f"{first} (both)" if first == second else f"first {first}, second {second}"
+        if numbers and values == ids and first != second:
+            text += " (record numbers; if they only count rows, they always differ and mean nothing)"
+        others.append(f"  {field_['column']}: {text}")
     return "\n".join([*lines, *(["Other fields:", *others] if others else [])])
 
 

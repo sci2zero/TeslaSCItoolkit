@@ -10,6 +10,7 @@ from tesci.adjudicate import (
     CONFLICT_SYSTEM_PROMPT,
     PROMPT_VERSION,
     DecisionCache,
+    OllamaError,
     OllamaRuntime,
     conflict_response_schema,
     context_size,
@@ -33,6 +34,14 @@ def _refuse_options(names: dict[str, str], needed: str) -> None:
     given = [flag for name, flag in names.items() if context.get_parameter_source(name) == ParameterSource.COMMANDLINE]
     if given:
         raise click.UsageError(f"{', '.join(given)} can only be used with {needed}.")
+
+
+def _refuse_remote(reason: str) -> None:
+    raise click.UsageError(
+        f"{reason} Web of Science and Scopus licences do not "
+        "permit processing licensed content through hosted AI services. Pass --allow-remote "
+        "only for data you are certain may leave this machine."
+    )
 
 
 def _refuse_overwriting(out: Path, cache: Path, inputs: list[Path | None]) -> None:
@@ -98,17 +107,10 @@ def adjudicate_cli(pairs, conflicts, src, reconciled, out, fields, left_prefix, 
         _refuse_options(ONLY_WITH_PAIRS, "--pairs")
     cache = cache or out.with_suffix(".cache.jsonl")
     _refuse_overwriting(out, cache, [pairs, conflicts, reconciled, *src])
-    remote = None
-    if not is_local(base_url):
-        remote = f"'{base_url}' is not a local runtime."
-    elif OllamaRuntime(model=model, base_url=base_url).is_cloud_model():
-        remote = f"'{model}' is a cloud model, which Ollama runs on a hosted service."
-    if remote and not allow_remote:
-        raise click.UsageError(
-            f"{remote} Web of Science and Scopus licences do not "
-            "permit processing licensed content through hosted AI services. Pass --allow-remote "
-            "only for data you are certain may leave this machine."
-        )
+    if conflicts is not None and out.suffix.lower() != ".csv":
+        raise click.UsageError("--out must end in .csv, so that the review can read it.")
+    if not allow_remote and not is_local(base_url):
+        _refuse_remote(f"'{base_url}' is not a local runtime.")
 
     if conflicts is not None:
         schema = conflict_response_schema()
@@ -136,7 +138,12 @@ def adjudicate_cli(pairs, conflicts, src, reconciled, out, fields, left_prefix, 
     if conflicts is not None:
         num_ctx = context_size([render(record) for record in records], system_prompt, num_predict)
     runtime = OllamaRuntime(model=model, base_url=base_url, seed=seed, terse=terse, num_predict=num_predict, num_ctx=num_ctx)
-    if conflicts is not None and records and not runtime.is_reachable():
+    try:
+        if records and not allow_remote and runtime.is_cloud_model():
+            _refuse_remote(f"'{model}' is a cloud model, which Ollama runs on a hosted service.")
+    except OllamaError as e:
+        raise click.ClickException(f"Could not check the model with Ollama. Is it running? {e}") from e
+    if records and not runtime.is_reachable():
         raise click.ClickException(f"Could not reach Ollama at {base_url}. Is it running?")
     identity = runtime.identity()
     if not identity.get("digest"):

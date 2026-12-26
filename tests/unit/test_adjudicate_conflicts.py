@@ -7,6 +7,7 @@ from __future__ import annotations
 
 
 import json
+import socket
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
@@ -20,6 +21,7 @@ from tesci.adjudicate import (
     CONFLICT_PROMPT_VERSION,
     PROMPT_VERSION,
     DecisionCache,
+    OllamaError,
     OllamaRuntime,
     conflict_response_schema,
     context_size,
@@ -167,11 +169,18 @@ class TestCard:
         assert "Smith" in card and "Jones" in card
         assert len(card) < 800
 
-    def test_leaves_out_row_ids_because_they_differ_in_every_pair(self):
+    def test_labels_ids_that_may_only_count_rows(self):
         context = [{"column": "dateid", "first": "3716", "second": "3717"}, {"column": "lab", "first": "R-98", "second": "R-98"}]
         card = format_conflict_card(self.item(context=context))
-        assert "3716" not in card and "dateid" not in card
+        assert "dateid: first 3716, second 3717 (record numbers; if they only count rows" in card
         assert "lab: R-98 (both)" in card
+
+    def test_leaves_out_row_numbers_that_only_one_source_has(self):
+        context = [{"column": "aid", "first": "3716", "second": ""}, {"column": "bid", "first": None, "second": "3717"},
+                   {"column": "site", "first": "", "second": "Cava Romita"}]
+        card = format_conflict_card(self.item(context=context))
+        assert "aid" not in card and "bid" not in card
+        assert "site: first (missing), second Cava Romita" in card
 
     def test_gives_the_distance_between_two_positions(self):
         assert "12.5 km apart" in format_conflict_card(self.item(map={"first": [1, 2], "second": [1, 2], "km": 12.5}))
@@ -274,6 +283,11 @@ class TestCommand:
         assert "would overwrite" in result.output
         assert conflicts.read_bytes() == written and not model.prompts
 
+    def test_an_output_the_review_could_not_read_is_refused(self, conflicts, model):
+        result = _run("--conflicts", conflicts, "--out", conflicts.parent / "triage.json")
+        assert result.exit_code == 2
+        assert ".csv" in result.output and not model.prompts
+
     def test_a_file_that_is_not_a_conflicts_table_is_refused(self, tmp_path, model):
         path = tmp_path / "other.csv"
         path.write_text("a,b\n1,2\n", encoding="utf-8")
@@ -344,6 +358,30 @@ class TestLicensingGuard:
         ollama.replies[path] = reply
         assert OllamaRuntime(model="m", base_url=ollama.url).is_cloud_model() == cloud
 
+    @pytest.mark.parametrize("mode", ["--pairs", "--conflicts"])
+    def test_nothing_is_sent_when_ollama_does_not_say_where_the_model_runs(self, conflicts, ollama, mode):
+        ollama.replies.update({"/api/show": [], "/api/chat": {}})
+        result = _run(mode, conflicts, "--out", conflicts.parent / "out.csv", "--model", "m", "--base-url", ollama.url)
+        assert result.exit_code == 1
+        assert "Could not check the model" in result.output
+        assert "/api/chat" not in [path for path, _ in ollama.asked]
+
+    @pytest.mark.parametrize("reply", ["nonsense\r\n\r\n", "HTTP/1.1 200 OK\r\nContent-Length: 99\r\n\r\n{", "HTTP/1.1 200 OK\r\n\r\n[]"])
+    def test_another_service_on_the_port_is_not_taken_for_ollama(self, reply):
+        with socket.create_server(("127.0.0.1", 0)) as server:
+            def answer():
+                connection, _ = server.accept()
+                with connection:
+                    connection.recv(4096)
+                    connection.sendall(reply.encode())
+
+            threading.Thread(target=answer, daemon=True).start()
+            assert not OllamaRuntime(model="m", base_url=f"http://127.0.0.1:{server.getsockname()[1]}").is_reachable()
+
+    def test_a_missing_model_is_not_a_cloud_model(self, ollama):
+        del ollama.replies["/api/show"]
+        assert not OllamaRuntime(model="nope", base_url=ollama.url).is_cloud_model()
+
     def test_proxy_settings_are_ignored_for_a_local_runtime(self, ollama, monkeypatch):
         monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:1")
         monkeypatch.setenv("http_proxy", "http://127.0.0.1:1")
@@ -373,7 +411,7 @@ class TestRuntime:
             self.chat(ollama, done_reason="length", eval_count=512)
 
     def test_an_error_carries_what_the_runtime_said(self, ollama):
-        with pytest.raises(RuntimeError, match="404.*model not found"):
+        with pytest.raises(OllamaError, match="404.*model not found"):
             OllamaRuntime(model="m", base_url=ollama.url).decide("card", {}, "system")
 
     @pytest.mark.parametrize("length, size", [(0, 4096), (7000, 4096), (8000, 8192), (25_000, 16384), (10**6, 32768)])
