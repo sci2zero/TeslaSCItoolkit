@@ -629,6 +629,53 @@ def test_a_reviewed_table_can_be_merged_and_reviewed_again():
     assert "_tesci_review_status" not in reconciled and len(items) == 1
 
 
+def test_ids_may_come_from_an_earlier_merge():
+    first = pd.DataFrame({"_tesci_first_id": ["W1", "W2"], "title": ["One", "Two"], "year": [1, 2]})
+    second = pd.DataFrame({"_tesci_first_id": ["S1"], "title": ["One"], "year": [3]})
+    columns = [{**TITLE, "from_": "title"}]
+    ids = {"first_id_col": "_tesci_first_id", "second_id_col": "_tesci_first_id"}
+    reconciled, items, _ = _merge(first, second, columns, [_pair(0, 0)], **ids)
+    assert reconciled["_tesci_first_id"].tolist() == ["W1", "W2"] and items[0]["second_id"] == "S1"
+    clusters, _, _ = _merge(first, first, columns, [_pair(0, 1)], [first], self_dedup=True, first_id_col="_tesci_first_id")
+    assert clusters["_tesci_second_id"].tolist() == ["W2"]
+    with pytest.raises(ValueError, match="cannot be compared"):
+        _merge(first, second, [{**TITLE, "into_": "_tesci_first_id", "from_": "_tesci_first_id"}], [_pair(0, 0)])
+
+
+def test_a_picked_position_is_replayed_whole_without_the_sources(merged):
+    saved = _session(merged).save_decisions({"0-0": {"action": "custom", "fields": {"latitude": {"choice": "second"}}}})
+    assert saved["0-0"]["fields"]["latitude"] == {"choice": "second", "value": "42.8", "with": {"longitude": "11.1"}}
+
+    first = pd.DataFrame({"title": ["A"], "latitude": [40.0], "longitude": [10.0], "year": [1]})
+    second = pd.DataFrame({"name": ["A"], "lat": [40.01], "long": [10.02], "year": [2]})
+    reconciled, conflicts, _ = reconcile_and_audit(first, second, [TITLE, GEO], [_pair(0, 0)], column_distance)
+    pick = {"choice": "second", "value": "40.01", "with": {"longitude": "10.02"}}
+    items = build_review_items(conflicts, reconciled)
+    table, _ = apply_review_decisions(reconciled, items, {"0-0": {"action": "custom", "fields": {"latitude": pick}}})
+    assert table[["latitude", "longitude"]].values.tolist() == [["40.01", "10.02"]]
+
+
+def test_a_value_a_field_rule_chose_is_counted_when_its_record_leaves():
+    table = pd.DataFrame({"title": ["T"] * 3, "cited": [1, 2, 3]})
+    columns, pairs = [{**TITLE, "from_": "title"}], [_pair(0, 1), _pair(0, 2)]
+    decide = {"0-2": {"action": "keep_both"}, "1-2": {"action": "keep_both"}}
+    for rules, expected in (({"field_rules": {"cited": "max"}}, 1), ({}, 0)):
+        reconciled, items, sources = _merge(table, table, columns, pairs, [table], self_dedup=True, reconcile_cfg=rules)
+        _, summary = apply_review_decisions(reconciled, items, decide, sources)
+        assert summary["contradictions"] == expected
+
+
+def test_a_custom_decision_is_stale_once_the_pair_is_joined(merged):
+    session = _session(merged)
+    saved = session.save_decisions({"2-2": {"action": "custom", "fields": {"cra": {"choice": "first"}}}})["2-2"]
+    assert not review._is_stale(session.items[2], saved)
+    assert review._is_stale({**session.items[2], "joined": True}, saved)
+
+
+def test_a_latitude_whose_name_repeats_the_syllable_finds_its_longitude():
+    assert review._longitudes_by_name("calculated_lat", ["calculated_lat", "calculated_lon"]) == ["calculated_lon"]
+
+
 def test_the_bookkeeping_of_an_earlier_merge_is_not_reviewed():
     first = pd.DataFrame({"title": ["One"], "year": [1], "_tesci_source": ["first"], "_tesci_first_index": [4]})
     second = pd.DataFrame({"title": ["One"], "year": [2], "_tesci_source": ["cluster"], "_tesci_first_index": [7]})

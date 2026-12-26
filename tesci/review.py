@@ -101,7 +101,11 @@ def _within(values: Iterable[str], limit: float) -> bool:
 
 
 def _longitudes_by_name(latitude: str, columns: list[str]) -> list[str]:
-    names = [latitude.replace("lat", lon) for lon in ("long", "lon", "lng")] if "lat" in latitude else []
+    names = [
+        latitude[: at.start()] + lon + latitude[at.end() :]
+        for at in reversed(list(re.finditer("lat", latitude)))
+        for lon in ("long", "lon", "lng")
+    ]
     return [name for name in names if name in columns]
 
 
@@ -596,23 +600,39 @@ def _is_stale(item: dict, decision: dict, columns: Iterable[str] | None = None) 
         return True
     if not decision.get("fingerprint"):
         return False
+    # Only this action means something else once merge joins or separates the pair.
+    if decision.get("action") == "custom" and decision.get("joined", item["joined"]) != item["joined"]:
+        return True
     shown = {f["column"]: f for f in item["fields"] + item["context"]}
     for column, field in (decision.get("fields") or {}).items():
         if columns is not None and column not in columns:
             return True
-        now = shown.get(column, {}).get(field.get("choice"))
-        if field.get("choice") != "custom" and "value" in field and now is not None and not _same(now, field["value"]):
-            return True
+        if field.get("choice") == "custom" or "value" not in field:
+            continue
+        for name, value in {column: field["value"], **(field.get("with") or {})}.items():
+            now = shown.get(name, {}).get(field["choice"])
+            if now is not None and not _same(now, value):
+                return True
     return False
 
 
 def _with_picked_values(item: dict, fields: dict[str, dict]) -> dict[str, dict]:
-    """The fields with the value each pick stands for, so that it can be checked and replayed later."""
+    """The fields with the value each pick stands for, so that it can be checked and replayed later.
+
+    A picked half of a position also records the other half, under ``with``.
+    """
+    partner = {c: other for pair in item["coordinates"] for c, other in (pair, pair[::-1])}
     shown = {f["column"]: f for f in item["fields"] + item["context"]}
     out = {}
     for column, field in fields.items():
         value = None if field["choice"] == "custom" else shown.get(column, {}).get(field["choice"])
-        out[column] = field if value is None else {"choice": field["choice"], "value": value}
+        if value is None:
+            out[column] = field
+            continue
+        out[column] = {"choice": field["choice"], "value": value}
+        half = shown.get(partner.get(column), {}).get(field["choice"])
+        if half is not None:
+            out[column]["with"] = {partner[column]: half}
     return out
 
 
@@ -715,8 +735,13 @@ def _collect_votes(
 
     def value(column: str, choice: str) -> str | None:
         found = fields[column][choice] if column in fields else records.cell(pair[choice == "second"], column)
-        saved = overrides.get(column, {})
-        return saved.get("value") if found is None and saved.get("choice") == choice else found
+        if found is not None:
+            return found
+        saved = {}
+        for name, field in overrides.items():
+            if field["choice"] == choice:
+                saved.update({name: field.get("value"), **(field.get("with") or {})})
+        return saved.get(column)
 
     def prefer(columns: tuple[str, ...], choice: str) -> None:
         other = "second" if choice == "first" else "first"
@@ -764,6 +789,7 @@ def apply_review_decisions(
 
     Splitting a row needs the original records. Without ``sources``, cells the conflicts file does
     not mention keep the joined value on both rows, and ``columns_not_restored`` lists them.
+    ``contradictions`` counts the values that the decisions leave open.
     """
     records = _Records(reconciled, sources)
     mapping = {}
@@ -851,6 +877,8 @@ def apply_review_decisions(
         if len(homes) == 1:
             inside.setdefault(homes.pop(), []).append(item)
 
+    by_rule: set[tuple[int, str]] = set()
+
     def part(n: int, group: set[Record]) -> dict:
         """What a reconciled row contributes to a group that holds only some of its records."""
         row = records.rows[n]
@@ -866,9 +894,15 @@ def apply_review_decisions(
             records.incomplete.update(c for c, v in values.items() if v is None and (records.sources or c in filled))
             own.append({c: row[c] if v is None else v for c, v in values.items()})
         out = _fold(own, records.columns, coordinates)
+        every = [{c: records.cell(record, c) for c in records.columns} for record in records.members[n]]
         for columns in units:
             if any(all(_same(row[c], r[c]) for c in columns) for r in own):
                 out.update((c, row[c]) for c in columns)
+            elif len(own) > 1 and len(columns) == 1:
+                # The value came from a field rule, which this table does not say, if it was not the first one.
+                (c,) = columns
+                if len({_key(r[c]) for r in own if r[c]}) > 1 and not _same(next((r[c] for r in every if r[c]), ""), row[c]):
+                    by_rule.add((n, c))
         return out
 
     rows = []
@@ -899,7 +933,7 @@ def apply_review_decisions(
         "not_reviewed": len(items) - sum(1 for _, d in decided if d.get("action")),
         "rows_joined": sum(len({records.row_of[r] for r in group}) > 1 for _, group in groups),
         "rows_split": sum(len({group_of[r] for r in m}) > 1 for m in records.members),
-        "contradictions": contradictions,
+        "contradictions": contradictions + len(by_rule),
         "stale_decisions": stale,
         "unknown_decisions": len(set(decisions) - {item["id"] for item in items}),
         "columns_not_restored": sorted(records.incomplete),
@@ -1033,6 +1067,7 @@ class ReviewSession:
                 if entry.get("fields"):
                     entry["fields"] = _with_picked_values(self._by_id[pair], entry["fields"])
                 entry["fingerprint"] = self._by_id[pair]["fingerprint"]
+                entry["joined"] = self._by_id[pair]["joined"]
                 entry["records"] = self._by_id[pair]["records"] or entry.get("records", "")
                 entry["updated"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
                 decisions[pair] = saved[pair] = entry
