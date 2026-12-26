@@ -726,9 +726,13 @@ class _Votes:
             lost = self.lost.get(columns, set())
             # Without a geo rule, merge fills each half of a position separately.
             mixed = len(columns) > 1 and all(any(k[n] == half for k in lost | set(unbeaten)) for n, half in enumerate(current))
-            if current in unbeaten or not unbeaten:
+
+            def among(values: Iterable[tuple]) -> bool:
+                return any(all(map(_written_from, value, current)) for value in values)
+
+            if among(unbeaten) or not unbeaten:
                 pass
-            elif current in lost or mixed:
+            elif among(lost) or mixed:
                 row.update(zip(columns, next(iter(unbeaten.values()))))
             else:
                 self.contradictions.update(columns)
