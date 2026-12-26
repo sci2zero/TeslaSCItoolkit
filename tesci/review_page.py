@@ -53,7 +53,7 @@ textarea{width:100%;min-height:70px}
 <script>
 const META=__META__,LABEL={keep_first:'Keep first',keep_second:'Keep second',keep_both:'Keep both',custom:'Custom',unsure:'Unsure'};
 const TONE={keep_first:'good',keep_second:'good',keep_both:'good',custom:'good',unsure:'warn'},BAR={keep_first:'#1d7a4a',keep_second:'#3f9d6c',custom:'#69bd90',keep_both:'#4d7fc0',unsure:'#c98a2b'};
-let items=[],byId={},dec={},view=[],cur=0,map=null,pending={},rev={},prior={},failing=false,busy=0,timer=null,queue=Promise.resolve();
+let items=[],byId={},dec={},view=[],cur=0,map=null,pending={},rev={},prior={},seen={},failing=false,busy=0,timer=null,queue=Promise.resolve();
 const $=s=>document.querySelector(s),$$=s=>[...document.querySelectorAll(s)];
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>'&#'+c.charCodeAt(0)+';');
 const words=s=>s.replace(/_/g,' ');
@@ -67,7 +67,8 @@ async function call(url,body){const data=body===undefined?null:new TextEncoder()
  const r=await fetch(url,data?{method:'POST',keepalive:data.length<30000,headers:{'Content-Type':'application/json'},body:data}:{});
  const j=await r.json();if(!r.ok)throw Object.assign(Error(j.error||r.statusText),{status:r.status});return j}
 async function save(changes,at){const ids=Object.keys(changes),here=ids.includes(view[cur]?.id);
- try{const got=await call('/api/decision',changes);failing=false;
+ try{const got=await call('/api/decision',Object.fromEntries(ids.map(id=>[id,{...changes[id],seen:seen[id]||''}])));failing=false;
+  for(const id of ids)seen[id]=got[id]?.updated||'';
   for(const id of ids)if(rev[id]===at[id]){got[id]?dec[id]=got[id]:delete dec[id];refresh(byId[id])}
   if(here)saved('Saved')}
  catch(e){if(e.status===400&&ids.length>1){for(const id of ids)await save({[id]:changes[id]},at);return}
@@ -148,7 +149,7 @@ $('#bulk').onclick=async()=>{const a=$('#bulkto').value,to=i=>a==='suggested'?(L
  const over=hit.filter(i=>status(i)!=='todo').length,join=hit.filter(i=>!i.joined&&['keep_first','keep_second'].includes(to(i))).length,old=hit.filter(i=>dec[i.id]&&!live(i)).length,split=hit.filter(i=>i.joined&&to(i)==='keep_both').length;
  if(!confirm(`Decide ${hit.length} pair${hit.length>1?'s':''}?`+(over?`\n${over} already decided will be replaced.`:'')+(join?`\n${join} will be joined into one row.`:'')+(split?`\n${split} will be split into two rows.`:'')+(old?`\n${old} had a decision on other values, which is dropped with its comment.`:'')+'\nOther comments are kept.'))return;
  await flush();if(Object.keys(pending).length)return toast('Nothing applied: an earlier decision is not saved yet.',8000);for(const i of hit)pending[i.id]=dec[i.id]={action:to(i),fields:{},comment:live(i)?.comment||'',fingerprint:i.fingerprint,records:i.records};await flush();filter();show(cur)};
-$('#export').onclick=async()=>{await flush();if(Object.keys(pending).length)return toast('Not exported: some decisions are not saved yet.',8000);try{const r=await call('/api/export',{});toast(`Wrote ${r.out}: ${r.rows} rows, ${r.not_reviewed} pairs not reviewed`+(r.contradictions?`, ${r.contradictions} contradictory decisions`:'')+(r.columns_not_restored.length?`. On split rows, ${r.columns_not_restored.join(', ')} may hold the other record's value${META.hasSources?'':'; pass --src to restore them'}`:''),9000)}catch(e){toast('Export failed: '+e.message,9000)}};
+$('#export').onclick=async()=>{await flush();if(Object.keys(pending).length)return toast('Not exported: some decisions are not saved yet.',8000);try{const r=await call('/api/export',{});toast(`Wrote ${r.out}: ${r.rows} rows, ${r.not_reviewed} pairs not reviewed`+(r.contradictions?`, ${r.contradictions} contradictory decisions`:'')+(r.columns_not_restored.length?`. On some rows, ${r.columns_not_restored.join(', ')} may hold the other record's value${META.hasSources?'':'; pass --src to restore them'}`:''),9000)}catch(e){toast('Export failed: '+e.message,9000)}};
 addEventListener('pagehide',flush);addEventListener('beforeunload',e=>{flush();if(failing||busy)e.preventDefault()});
 addEventListener('keydown',e=>{if(e.ctrlKey||e.metaKey||e.altKey)return;if(['TEXTAREA','INPUT','SELECT'].includes(document.activeElement.tagName)){if(e.key==='Escape')document.activeElement.blur();return}
  const act={1:'keep_first',2:'keep_second',b:'keep_both',u:'unsure'}[e.key];
@@ -157,7 +158,7 @@ addEventListener('keydown',e=>{if(e.ctrlKey||e.metaKey||e.altKey)return;if(['TEX
  else if(act){if(!e.repeat)decide(act)}else return;e.preventDefault()});
 (async()=>{$('#title').textContent='Review: '+META.title;document.title=META.title;if(!META.out){$('#export').disabled=true;$('#export').title='Start with --reconciled to export'}
  try{[items,dec]=await Promise.all([call('/api/items'),call('/api/decisions')])}catch(e){$('#detail').textContent='Could not load the review: '+e.message;return}
- for(const i of items){byId[i.id]=i;i.pairs=Object.fromEntries(i.coordinates.flatMap(([a,b])=>[[a,b],[b,a]]));i.text=[i.id,name(i),i.annotation?.rationale,...i.fields.flatMap(f=>[f.column,f.first,f.second])].join(' ').toLowerCase()}
+ for(const i of items){byId[i.id]=i;seen[i.id]=dec[i.id]?.updated||'';i.pairs=Object.fromEntries(i.coordinates.flatMap(([a,b])=>[[a,b],[b,a]]));i.text=[i.id,name(i),i.annotation?.rationale,...i.fields.flatMap(f=>[f.column,f.first,f.second])].join(' ').toLowerCase()}
  const types=[...new Set(items.flatMap(i=>i.fields.map(f=>f.conflict_type)).filter(Boolean))].sort();
  $('#ftype').innerHTML='<option value="">All conflicts</option>'+types.map(t=>`<option value="${esc(t)}">${esc(words(t))}</option>`).join('');
  const notes=items.some(i=>i.annotation);$('#llm').hidden=!notes;

@@ -72,7 +72,8 @@ def _key(value: Any) -> str:
     text = _text(value).strip()
     if re.search(r":\d\d\.\d+$", text):
         text = text.rstrip("0").rstrip(".")
-    text = text.removesuffix(" 00:00:00")
+    # An Excel file does not keep the kind of line break a cell had.
+    text = re.sub(r"[\r\n]+", "\n", text.removesuffix(" 00:00:00"))
     return text.removesuffix(".0") if re.fullmatch(r"-?\d+\.0", text) else text
 
 
@@ -167,11 +168,15 @@ def load_annotations(path: Path) -> dict[str, dict]:
     """Read suggestions from a CSV or JSON file, keyed by pair."""
     if path.suffix.lower() == ".json":
         content = json.loads(path.read_text(encoding="utf-8"))
-        rows = [{"id": k, **v} for k, v in content.items()] if isinstance(content, dict) else content
+        if isinstance(content, dict):
+            content = [{"id": k, **v} if isinstance(v, dict) else {k: v} for k, v in content.items()]
+        rows = content
     else:
         rows = read_table(path).to_dict("records")
     annotations = {}
     for row in rows:
+        if not isinstance(row, dict) or any(isinstance(v, (list, dict)) for v in row.values()):
+            raise ValueError(f"{path.name}: every suggestion must be an object with plain values, not {json.dumps(row)[:80]}.")
         pair = _text(row.get("id"))
         if not pair:
             if _is_blank_cell(row.get("first_index")) or _is_blank_cell(row.get("second_index")):
@@ -196,6 +201,9 @@ class _Records:
         self.sources = [source_cells(table) for table in sources or []]
         if reconciled is not None and "_tesci_review_status" in reconciled.columns:
             raise ValueError("This table has been reviewed already. Pass the *-reconciled.csv that merge wrote.")
+        written = [f"_tesci_{name}" for name in ("source", "first_id", "second_id", "first_index", "second_index")]
+        if reconciled is not None and not set(written) <= set(reconciled.columns):
+            raise ValueError("This is not a table that merge reconciled. Pass the *-reconciled.csv it wrote.")
         kinds = {row["_tesci_source"] for row in self.rows}
         self.one_table = (
             "cluster" in kinds or not kinds & {"both", "second"} if self.rows else len(self.sources) == 1
@@ -417,7 +425,8 @@ def _check_same_merge(records: _Records, first: Record, second: Record, found: l
     homes = [records.row_of[record] for record in (first, second)]
     joined = homes[0] == homes[1]
     same = joined == (found[0]["merged"].lower() == "true")
-    for row in found:
+    same &= all(row["into_column"] in records.columns for row in found)
+    for row in found if same else ():
         values = [row["first_value"], row["second_value"]]
         if joined and len(records.members[homes[0]]) == 2:
             same &= any(_same(records.rows[homes[0]][row["into_column"]], v) for v in values)
@@ -1041,7 +1050,9 @@ class ReviewSession:
 
         Keys an entry leaves out keep their saved value. None, or an entry with nothing left in
         it, removes the decision. An entry may carry the ``fingerprint`` and ``records`` of the
-        card it was made on, and is refused when that is not the card this review has.
+        card it was made on, and is refused when that is not the card this review has. With
+        ``seen``, the ``updated`` time of the entry it is based on, it is also refused when the
+        entry has changed since.
         """
         with self._lock:
             decisions = self.load_decisions()
@@ -1057,6 +1068,8 @@ class ReviewSession:
                 if _is_stale(self._by_id[pair], change):
                     raise RefusedDecision("this page shows an earlier merge. Reload it.")
                 entry = dict(decisions.get(pair) or {})
+                if change.get("seen", entry.get("updated", "")) != entry.get("updated", ""):
+                    raise RefusedDecision("this pair was decided in another window. Reload the page.")
                 if _is_stale(self._by_id[pair], entry, self._columns):
                     entry = {}
                 entry.update({k: change[k] for k in ("action", "fields", "comment") if k in change})
@@ -1069,7 +1082,7 @@ class ReviewSession:
                 entry["fingerprint"] = self._by_id[pair]["fingerprint"]
                 entry["joined"] = self._by_id[pair]["joined"]
                 entry["records"] = self._by_id[pair]["records"] or entry.get("records", "")
-                entry["updated"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+                entry["updated"] = datetime.now(timezone.utc).isoformat(timespec="microseconds")
                 decisions[pair] = saved[pair] = entry
             text = json.dumps(decisions, indent=1, ensure_ascii=False)
             _replace_file(self.decisions_path, lambda path: path.write_text(text, encoding="utf-8"))

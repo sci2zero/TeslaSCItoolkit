@@ -175,7 +175,8 @@ def source_cells(table: pd.DataFrame) -> pd.DataFrame:
         column = table.iloc[:, n]
         if pd.api.types.is_float_dtype(column.dtype) and column.isna().any():
             filled = column.dropna()
-            if len(filled) and np.isfinite(filled).all() and (filled == filled.round()).all():
+            # Beyond 2^53 a float no longer holds every whole number, so its digits cannot be trusted.
+            if len(filled) and (filled.abs() < 2**53).all() and (filled == filled.round()).all():
                 out.isetitem(n, pd.Series([None if pd.isna(v) else int(v) for v in column], index=table.index, dtype=object))
     return out
 
@@ -657,7 +658,7 @@ def _reconcile_clusters(
         scores = scores_by_cluster.get(root, [])
         out_row["_tesci_source"] = "cluster" if others else "first"
         out_row["_tesci_first_id"] = id_of(ordered[0])
-        out_row["_tesci_second_id"] = ";".join(str(id_of(pos)) for pos in others) if ids and others else None
+        out_row["_tesci_second_id"] = ";".join("" if _is_blank_cell(id_of(pos)) else str(id_of(pos)) for pos in others) if ids and others else None
         out_row["_tesci_first_index"] = ordered[0]
         out_row["_tesci_second_index"] = ";".join(str(pos) for pos in others) or None
         out_row["_tesci_match_score"] = min(scores) if scores else None

@@ -676,6 +676,48 @@ def test_a_latitude_whose_name_repeats_the_syllable_finds_its_longitude():
     assert review._longitudes_by_name("calculated_lat", ["calculated_lat", "calculated_lon"]) == ["calculated_lon"]
 
 
+def test_ids_beyond_the_reach_of_a_float_are_not_made_up():
+    first = pd.DataFrame({"no": [1234567890123456789, 1234567890123456790, None], "title": ["A", "B", "C"], "year": [1, 2, 3]})
+    second = pd.DataFrame({"title": ["A"], "year": [9]})
+    reconciled, _, _ = _merge(first, second, [{**TITLE, "from_": "title"}], [_pair(0, 0)], first_id_col="no")
+    assert "e+18" in reconciled["_tesci_first_id"].iat[0]
+
+
+def test_a_blank_id_in_a_cluster_stays_blank():
+    table = pd.DataFrame({"no": ["1", None, "3"], "title": ["T"] * 3, "year": [1, 2, 3]})
+    columns, pairs = [{**TITLE, "from_": "title"}], [_pair(0, 1), _pair(0, 2)]
+    reconciled, items, sources = _merge(table, table, columns, pairs, [table], self_dedup=True, first_id_col="no")
+    decide = {pair: {"action": "keep_both"} for pair in ("0-1", "1-2")}
+    result, _ = apply_review_decisions(reconciled, items, decide, sources)
+    assert dict(zip(result["_tesci_first_index"], result["_tesci_first_id"])) == {"0": "1", "1": ""}
+
+
+def test_files_that_are_not_what_they_should_be_are_named(merged, tmp_path):
+    merged["decisions"].write_text("{}", encoding="utf-8")
+    assert "not a table that merge reconciled" in _review(merged, "-r", str(merged["first"]), "--apply-only").output
+    other = tmp_path / "other.csv"
+    read_table(merged["reconciled"]).drop(columns="sitename").to_csv(other, index=False)
+    assert "same merge" in _review(merged, "-r", str(other), "--apply-only").output
+    notes = tmp_path / "notes.json"
+    for content in ({"0-0": "keep_first"}, [{"id": "0-0", "rationale": ["a", "b"]}]):
+        notes.write_text(json.dumps(content), encoding="utf-8")
+        with pytest.raises(ValueError, match="notes.json"):
+            load_annotations(notes)
+
+
+def test_a_save_based_on_an_older_entry_is_refused(merged):
+    session = _session(merged)
+    first = session.save_decisions({"0-0": {"comment": "checked with the lab", "seen": ""}})["0-0"]
+    with pytest.raises(ValueError, match="another window"):
+        session.save_decisions({"0-0": {"action": "keep_first", "comment": "", "seen": ""}})
+    session.save_decisions({"0-0": {"action": "keep_first", "seen": first["updated"]}})
+    assert session.load_decisions()["0-0"]["comment"] == "checked with the lab"
+
+
+def test_line_breaks_compare_equal_whatever_their_kind():
+    assert review._same("p\r\nq", "p\n\nq")
+
+
 def test_the_bookkeeping_of_an_earlier_merge_is_not_reviewed():
     first = pd.DataFrame({"title": ["One"], "year": [1], "_tesci_source": ["first"], "_tesci_first_index": [4]})
     second = pd.DataFrame({"title": ["One"], "year": [2], "_tesci_source": ["cluster"], "_tesci_first_index": [7]})
