@@ -30,6 +30,7 @@ import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from itertools import combinations
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -91,6 +92,15 @@ def _same(first: Any, second: Any) -> bool:
     return _key(first) == _key(second)
 
 
+def _written_from(source: Any, cell: Any) -> bool:
+    """Whether a cell of a merge output is a source value, allowing for the 15 digits Excel keeps."""
+    if _same(source, cell):
+        return True
+    numbers = _as_float(source), _as_float(cell)
+    is_long = any(len(re.sub(r"\D", "", _text(v))) >= 15 for v in (source, cell))
+    return is_long and None not in numbers and math.isclose(*numbers, rel_tol=1e-14)
+
+
 def _text_rows(table: pd.DataFrame) -> list[dict]:
     return [{c: _text(v) for c, v in row.items()} for row in table.to_dict("records")]
 
@@ -127,7 +137,7 @@ def _matches_conflicts(sources: list[pd.DataFrame], conflicts: pd.DataFrame) -> 
         for pos, name, expected in zip(conflicts[index], conflicts[column], conflicts[value]):
             if name not in table.columns or int(pos) >= len(table):
                 return False
-            if not _same(table[name].iat[int(pos)], expected):
+            if not _written_from(table[name].iat[int(pos)], expected):
                 return False
     return True
 
@@ -267,13 +277,13 @@ class _Records:
         names = dict(mapping)
 
         def copied(c: str, target: str) -> bool:
-            return all(_same(second[c][pos], row[target]) for row, pos in copies)
+            return all(_written_from(second[c][pos], row[target]) for row, pos in copies)
 
         def possible(c: str, target: str) -> bool:
             if not copied(c, target):
                 return False
             if target not in first:
-                return all(_same(second[c][q], row[target]) for row, _, q in joined)
+                return all(_written_from(second[c][q], row[target]) for row, _, q in joined)
             return all(_agree(first[target][p], second[c][q]) for _, p, q in joined)
 
         def supported(c: str, target: str) -> bool:
@@ -330,7 +340,7 @@ class _Records:
         if value is None and n is not None and len(self.members[n]) == 2 and column in self.rows[n]:
             (other,) = (r for r in self.members[n] if r != record)
             others = self._look_up(other, column)
-            if others is not None and not _same(others, self.rows[n][column]):
+            if others is not None and not _written_from(others, self.rows[n][column]):
                 return self.rows[n][column]
         return value
 
@@ -429,10 +439,10 @@ def _check_same_merge(records: _Records, first: Record, second: Record, found: l
     for row in found if same else ():
         values = [row["first_value"], row["second_value"]]
         if joined and len(records.members[homes[0]]) == 2:
-            same &= any(_same(records.rows[homes[0]][row["into_column"]], v) for v in values)
+            same &= any(_written_from(v, records.rows[homes[0]][row["into_column"]]) for v in values)
         elif not joined:
             same &= all(
-                len(records.members[n]) > 1 or _same(records.rows[n][row["into_column"]], v) for n, v in zip(homes, values)
+                len(records.members[n]) > 1 or _written_from(v, records.rows[n][row["into_column"]]) for n, v in zip(homes, values)
             )
     if not same:
         raise ValueError(

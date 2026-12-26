@@ -718,6 +718,24 @@ def test_line_breaks_compare_equal_whatever_their_kind():
     assert review._same("p\r\nq", "p\n\nq")
 
 
+def test_outputs_saved_as_excel_match_sources_with_more_digits(tmp_path):
+    first = pd.DataFrame({"title": ["One"], "size": [0.30000000000000004], "code": [12345678901234567]})
+    second = pd.DataFrame({"title": ["One"], "size": [1.1000000000000001], "code": [22345678901234999]})
+    reconciled, conflicts, _ = reconcile_and_audit(
+        first, second, [{**TITLE, "from_": "title"}], [_pair(0, 0)], column_distance
+    )
+    for name, table in {"r": reconciled, "c": conflicts}.items():
+        table.to_excel(tmp_path / f"{name}.xlsx", index=False, engine="openpyxl")
+    for name, table in {"first": first, "second": second}.items():
+        table.to_csv(tmp_path / f"{name}.csv", index=False)
+    conflicts, reconciled = read_table(tmp_path / "c.xlsx"), read_table(tmp_path / "r.xlsx")
+    sources = load_sources([tmp_path / "first.csv", tmp_path / "second.csv"], conflicts, reconciled)
+    items = build_review_items(conflicts, reconciled, sources)
+    table, _ = apply_review_decisions(reconciled, items, {"0-0": {"action": "keep_second"}}, sources)
+    assert table["code"].tolist() == ["22345678901234999"]
+    assert not review._written_from("007", "7")
+
+
 def test_the_bookkeeping_of_an_earlier_merge_is_not_reviewed():
     first = pd.DataFrame({"title": ["One"], "year": [1], "_tesci_source": ["first"], "_tesci_first_index": [4]})
     second = pd.DataFrame({"title": ["One"], "year": [2], "_tesci_source": ["cluster"], "_tesci_first_index": [7]})
