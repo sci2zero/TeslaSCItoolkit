@@ -284,12 +284,17 @@ class _Records:
                 return False
             if target not in first:
                 return all(_written_from(second[c][q], row[target]) for row, _, q in joined)
-            return all(_agree(first[target][p], second[c][q]) for _, p, q in joined)
+            # Where the first record is blank, a joined row shows what the second one had.
+            return all(
+                _agree(first[target][p], second[c][q]) if first[target][p]
+                else not second[c][q] or not row[target] or _written_from(second[c][q], row[target])
+                for row, p, q in joined
+            )
 
         def supported(c: str, target: str) -> bool:
             if any(second[c][pos] for _, pos in copies):
                 return True
-            both = [(first[target][p], second[c][q]) for _, p, q in joined] if target in first else []
+            both = [(first[target][p] or row[target], second[c][q]) for row, p, q in joined] if target in first else []
             both = [(a, b) for a, b in both if a and b]
             return bool(both) and all(_same(a, b) or _as_float(a) is None for a, b in both)
 

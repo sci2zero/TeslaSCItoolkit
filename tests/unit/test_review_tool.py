@@ -746,6 +746,17 @@ def test_a_blank_renamed_column_does_not_hide_the_record_id():
     assert table["id"].tolist() == ["A0", "B0", "A1"]
 
 
+def test_a_filled_blank_shows_which_column_was_renamed():
+    first = pd.DataFrame({"title": ["A"], "cra": [None], "site": ["x"]})
+    second = pd.DataFrame({"title": ["A"], "age": [200], "cra": [100], "site": ["y"]})
+    age = {"into_": "cra", "from_": "age", "similarity": {"scorer": "numeric", "within": 0}}
+    reconciled, items, sources = _merge(
+        first, second, [{**TITLE, "from_": "title"}, age], [_pair(0, 0)], reconcile_cfg={"union_columns": False}
+    )
+    table, _ = apply_review_decisions(reconciled, items, {"0-0": {"action": "keep_both"}}, sources)
+    assert table["cra"].tolist() == ["", "200"]
+
+
 def test_the_bookkeeping_of_an_earlier_merge_is_not_reviewed():
     first = pd.DataFrame({"title": ["One"], "year": [1], "_tesci_source": ["first"], "_tesci_first_index": [4]})
     second = pd.DataFrame({"title": ["One"], "year": [2], "_tesci_source": ["cluster"], "_tesci_first_index": [7]})
