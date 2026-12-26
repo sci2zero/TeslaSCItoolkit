@@ -1,0 +1,35 @@
+description: >
+  "Find radiocarbon dates that one database lists twice: rows of AIDA that share a laboratory code.
+  Rows that agree on age and error collapse into one, and rows that disagree are kept apart and
+  listed as conflicts for review. See examples/radiocarbon/README.md to run it on the bundled sample."
+
+join:
+  similarity: yes
+  similarity_config:
+    merge:
+      id_columns:
+        first: "DateID"
+      columns:
+        - from_: "LabID"
+          into_: "LabID"
+          similarity:
+            above: 100
+            cutoff: 100
+            preprocess: yes
+          is_reference: yes
+        # No at_most, so that a different age or error is kept for review instead of dropped.
+        - from_: "CRA"
+          into_: "CRA"
+          similarity:
+            scorer: numeric
+            within: 0
+        - from_: "Error"
+          into_: "Error"
+          similarity:
+            scorer: numeric
+            within: 0
+      reconcile:
+        enabled: yes
+        prefer: most_complete
+data:
+  dest: merged.xlsx

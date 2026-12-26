@@ -21,6 +21,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Similarity: `tesci similarity review` shows the conflicts of a merge in a browser, one card per
   pair of records, and applies the decisions to the reconciled table. `--apply-only` replays saved
   decisions without the browser.
+- Adjudicate: `--conflicts` has a local model suggest how to settle each conflict of a merge. The
+  suggestions show up in `tesci similarity review --annotations`.
+- Example 12, deduplicating the AIDA radiocarbon sample against itself.
 
 ## Fixed
 
@@ -32,6 +35,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   writing 2015 as 2015.0 when another cell in the column is blank or a decimal.
 - Similarity: a source that is itself the output of a merge no longer has its `_tesci_` columns
   compared and carried over as data.
+- Adjudicate: a remote address that contains a local host name no longer counts as local.
 - Adjudicate: concurrent workers no longer lose entries from the decision cache.
 - pandas 3 compatibility:
   - a blank value in a similarity merge's reference column no longer crashes the merge;

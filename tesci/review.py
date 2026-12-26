@@ -192,13 +192,14 @@ def load_annotations(path: Path) -> dict[str, dict]:
             if _is_blank_cell(row.get("first_index")) or _is_blank_cell(row.get("second_index")):
                 raise ValueError(f"{path.name} needs an id, or first_index and second_index, on every row.")
             pair = f"{int(float(row['first_index']))}-{int(float(row['second_index']))}"
-        annotations[pair] = {
+        note = {
             "suggested_action": _text(row.get("suggested_action")),
             "conflict_category": _text(row.get("conflict_category")),
             "confidence": _confidence_level(row.get("confidence")),
             "rationale": _text(row.get("rationale")),
-            "fingerprint": _text(row.get("fingerprint")),
         }
+        if any(note.values()):
+            annotations[pair] = {**note, "fingerprint": _text(row.get("fingerprint"))}
     return annotations
 
 
