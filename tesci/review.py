@@ -325,11 +325,11 @@ class _Records:
         for c in second:
             # Record ids share a name and always differ, and merge does not report them.
             if c not in names:
-                place(c, [n for n in by_name[c] if copied(c, n) and not contested(c, n)])
+                place(c, [n for n in by_name[c] if copied(c, n) and not contested(c, n, fits)])
         for c in second:
             if c not in names:
                 for n in self.columns:
-                    if n not in names.values() and possible(c, n):
+                    if n not in names.values() and (possible(c, n) or n in by_name[c] and copied(c, n)):
                         self._possible.setdefault(n, []).append(c)
         return [own, names]
 

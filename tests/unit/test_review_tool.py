@@ -736,6 +736,16 @@ def test_outputs_saved_as_excel_match_sources_with_more_digits(tmp_path):
     assert not review._written_from("007", "7")
 
 
+def test_a_blank_renamed_column_does_not_hide_the_record_id():
+    first = pd.DataFrame({"id": ["A0", "A1"], "title": ["One", "Two"], "year": [1, 2], "lon": [None, None]})
+    second = pd.DataFrame({"id": ["B0", "B1"], "title": ["One", "Two"], "year": [3, 2], "x": [None, None]})
+    columns = [{**TITLE, "from_": "title"}, {"into_": "lon", "from_": "x", "similarity": {"above": 90, "cutoff": 80}}]
+    ids = {"first_id_col": "id", "second_id_col": "id"}
+    reconciled, items, sources = _merge(first, second, columns, [_pair(0, 0), _pair(1, 1)], **ids)
+    table, _ = apply_review_decisions(reconciled, items, {"0-0": {"action": "keep_both"}}, sources)
+    assert table["id"].tolist() == ["A0", "B0", "A1"]
+
+
 def test_the_bookkeeping_of_an_earlier_merge_is_not_reviewed():
     first = pd.DataFrame({"title": ["One"], "year": [1], "_tesci_source": ["first"], "_tesci_first_index": [4]})
     second = pd.DataFrame({"title": ["One"], "year": [2], "_tesci_source": ["cluster"], "_tesci_first_index": [7]})
