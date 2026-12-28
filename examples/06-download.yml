@@ -3,6 +3,6 @@ description: >
 
 download:
   provider: "openalex"
-  # for faster download, update your email address in the url instead of <YOUR_EMAIL_ADDRESS>
-  url: "https://api.openalex.org/works?page=1&filter=authorships.institutions.lineage:i170726198,raw_affiliation_strings.search:Faculty+of+Technical+Sciences,publication_year:2023-2025&sort=relevance_score:desc&per_page=200&mailto=YOUR_EMAIL_ADDRESS"
+  # Replace YOUR_API_KEY with a free key from https://openalex.org/settings/api. See docs/how-to/download-from-openalex.md.
+  url: "https://api.openalex.org/works?filter=authorships.institutions.lineage:i170726198,raw_affiliation_strings.search:Faculty+of+Technical+Sciences,publication_year:2023-2025&sort=relevance_score:desc&per_page=100&api_key=YOUR_API_KEY"
   dest: "openalex-fac-tech-sci-2023-2025.csv"

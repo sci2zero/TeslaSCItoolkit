@@ -1,0 +1,46 @@
+description: >
+  "Add the made-up OpenAlex sample to a table that was merged with merge.yml.
+  See docs/how-to/merge-three-databases.md."
+
+join:
+  similarity: yes
+  similarity_config:
+    merge:
+      id_columns:
+        first: "UT"
+        second: "id"
+      columns:
+        - from_: "title"
+          into_: "Article Title"
+          is_reference: yes
+          similarity:
+            above: 90
+            cutoff: 70
+            preprocess: yes
+          preprocess:
+            strip_tags: yes
+        - from_: "publication_year"
+          into_: "Publication Year"
+          similarity:
+            scorer: numeric
+            within: 0
+            at_most: 1
+        - from_: "doi"
+          into_: "DOI"
+          similarity:
+            above: 100
+            cutoff: 100
+            preprocess: yes
+          preprocess:
+            replace:
+              "https://doi.org/": ""
+        - from_: "cited_by_count"
+          into_: "Times Cited"
+          similarity:
+            scorer: numeric
+            within: 1000
+      reconcile:
+        enabled: yes
+        prefer: first
+        field_rules:
+          "times cited": max

@@ -6,17 +6,20 @@ aggregate:
     columns:
       - salary
     function: sum
-    grouped: age
+    grouped:
+      - age
   - alias: avg_salary_by_age
     columns:
       - salary
     function: avg
-    grouped: age
+    grouped:
+      - age
   - alias: max_salary_by_age
     columns:
       - salary
     function: max
-    grouped: age
+    grouped:
+      - age
   - alias: min_salary_by_ages
     columns:
       - age

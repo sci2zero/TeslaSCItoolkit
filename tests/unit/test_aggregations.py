@@ -114,7 +114,7 @@ def test_unsupported_function_raises_value_error():
 @pytest.mark.xfail(
     strict=True,
     reason="grouped-column flatten assumes 'grouped' is always a list; a bare string "
-    "(examples/03-config-multiple-aggregations.yml uses `grouped: age`) is iterated "
+    "(`grouped: age`) is iterated "
     "character-by-character instead.",
 )
 def test_grouped_as_bare_string_is_supported():

@@ -1,0 +1,42 @@
+description: >
+  "Find papers that the made-up OpenAlex sample lists twice. See docs/how-to/find-duplicates.md."
+
+join:
+  similarity: yes
+  similarity_config:
+    merge:
+      id_columns:
+        first: "id"
+      columns:
+        # One source is compared with itself, so from_ and into_ name the same column.
+        - from_: "title"
+          into_: "title"
+          is_reference: yes
+          similarity:
+            above: 90
+            cutoff: 70
+            preprocess: yes
+          preprocess:
+            strip_tags: yes
+        - from_: "publication_year"
+          into_: "publication_year"
+          similarity:
+            scorer: numeric
+            within: 0
+            at_most: 1
+        - from_: "doi"
+          into_: "doi"
+          similarity:
+            above: 100
+            cutoff: 100
+            preprocess: yes
+        - from_: "cited_by_count"
+          into_: "cited_by_count"
+          similarity:
+            scorer: numeric
+            within: 1000
+      reconcile:
+        enabled: yes
+        prefer: most_complete
+        field_rules:
+          cited_by_count: max
