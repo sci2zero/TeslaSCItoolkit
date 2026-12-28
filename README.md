@@ -93,7 +93,7 @@ steps and explains what you see.
 
 Your files stay on your computer while you match, combine and review.
 [How matching works](https://github.com/sci2zero/TeslaSCItoolkit/blob/main/docs/explanation/how-matching-works.md)
-follows one pair through all of this.
+follows the pairs above through each step.
 
 ## Documentation
 
