@@ -3,16 +3,18 @@
 tesci never sees "the same paper". It sees two rows of text and numbers, and has to decide whether they
 describe one thing. This page follows the pairs from the [tutorial](../tutorial.md) through that decision.
 
-```mermaid
+![Each record is paired with its most similar partner, and each column is compared. The weakest result decides: exact or suggested pairs are joined, potential pairs are kept apart and you are asked, and pairs with no match are kept apart.](../images/matching.png)
+
+<!-- Mermaid source of the image:
 flowchart LR
-    A[First table] --> C[Find the most<br>similar partner]
-    B[Second table] --> C
-    C --> D[Compare<br>each column]
-    D --> E{Weakest<br>result}
-    E -->|exact or suggested| F[Join the records]
-    E -->|potential| G[Keep apart<br>and ask you]
-    E -->|no match| H[Keep apart]
-```
+    A[First table] ==> C[Find the most<br>similar partner]
+    B[Second table] ==> C
+    C ==> D[Compare<br>each column]
+    D ==> E{Weakest<br>result}
+    E ==>|exact or suggested| F[Join the records]
+    E ==>|potential| G[Keep apart<br>and ask you]
+    E ==>|no match| H[Keep apart]
+-->
 
 ## Step 1: find a likely partner
 
