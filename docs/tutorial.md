@@ -15,6 +15,9 @@ pip install .
 
 Stay in this folder for the rest of the tutorial.
 
+If pip says that the environment is externally managed, create a
+[virtual environment](https://docs.python.org/3/library/venv.html), activate it and run `pip install .` again.
+
 ## 2. Look at the two tables
 
 `examples/papers/web-of-science.csv` has four papers:
@@ -88,7 +91,8 @@ tesci prints two summaries. In the first one, look for these lines:
 
 ## 5. Look at the merged table
 
-Open `.tesci/config-final-reconciled.csv`. These are its main columns:
+Open `.tesci/config-final-reconciled.csv`. If you can't see the `.tesci` folder, your file manager is hiding it because
+its name starts with a dot. These are the main columns:
 
 <!-- check: .tesci/config-final-reconciled.csv -->
 | ut | eid | article title | publication year | doi | times cited | _tesci_source |

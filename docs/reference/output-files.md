@@ -68,7 +68,7 @@ Not listed: a blank next to a value, and numbers or positions no further apart t
 
 | Column | Meaning |
 |--|--|
-| `bucket` | `exact`, `suggested`, `potential` or `no_match`. With a single source also `transitive`: joined through a third row |
+| `bucket` | `exact`, `suggested`, `potential` or `no_match`. With a single source also `transitive`: joined through a third row. With the statistical and trained methods, `exact` means a merged pair with a very high probability |
 | `merged` | `True` for `exact`, `suggested` and `transitive` |
 | `reference_score` | Similarity of the reference column, from 0 to 100 |
 | `first_index`, `second_index`, `first_id`, `second_id` | The two records |

@@ -102,7 +102,7 @@ These steps change values only for the comparison. The reconciled table keeps th
 | `potential_threshold` | `0.2`, or `threshold` if that is lower | Probability from which a pair is `potential`. Not used by the `threshold` method |
 | `top_k` | `1` | How many of the most similar partners to compare for each record |
 | `exact_blocking_columns` | None | Also compare all pairs that share a value in these columns, given as `from_` and `into_` |
-| `one_to_one` | `yes` for `fellegi_sunter` and `learned` with two tables, otherwise `no` | Match each record with at most one other |
+| `one_to_one` | `yes` for `fellegi_sunter` and `learned` with two tables, otherwise `no` | Match each record with at most one other. Without it, several pairs can share a record, but the merged table of two sources still joins only the best one |
 | `self_dedup` | `no` | Same as `self_dedup` under `merge` |
 
 The `learned` method also needs one of these:
@@ -190,5 +190,5 @@ Column names here must match the table exactly, including upper and lower case.
 | Setting | Meaning |
 |--|--|
 | `provider` | `openalex`, the only one available |
-| `url` | An OpenAlex API address. tesci fetches every page of its results |
+| `url` | An OpenAlex API address. tesci fetches every page of its results, which needs an `api_key` in the address if there is more than one |
 | `dest` | The table to write, in `.tesci` |

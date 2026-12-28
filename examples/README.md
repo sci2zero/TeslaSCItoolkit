@@ -30,7 +30,7 @@ For examples 02 and 03, copy the CSV file into `.tesci` as well.
 | [bibliometric-study](bibliometric-study/config.yml) | The same settings as example 04 | The same |
 | [11](11-config-statistical-paradata.yml) | Statistical matching with a combined table | An export from each. Give Web of Science first |
 | [05](05-config-release.yml) | Publish a summary to GitHub | Your own repositories and a token |
-| [06](06-download.yml) | Download papers from OpenAlex | Your email address in the `url` |
+| [06](06-download.yml) | Download papers from OpenAlex | A free OpenAlex key in the `url` |
 
 ## Not working yet
 

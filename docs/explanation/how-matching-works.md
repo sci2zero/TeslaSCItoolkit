@@ -23,8 +23,8 @@ tutorial that is the title.
 For S3, "Citation patterns in small journals", the most similar title in the other table is W3's. That pair goes
 on to step 2. The search then runs the other way, from the first table to the second.
 
-This is why the reference column matters so much. If it is blank, the record can't be matched. If it is a poor
-clue, the right partner may never be compared.
+This is why the reference column matters so much. If it is blank, tesci has nothing to search with and leaves the
+record unmatched. If it is a poor clue, the right partner may never be compared.
 
 ## Step 2: compare each column
 
@@ -70,8 +70,9 @@ For each joined pair, tesci builds one row:
 - If both have one, `prefer` says which record wins, and `field_rules` makes exceptions. The tutorial uses `max`
   for citations, so W1 gets 15.
 
-Values that disagree are also written to a separate list, so nothing disappears without a trace.
-[Why tesci keeps disagreements](why-disagreements-are-kept.md) explains the reason for that.
+Values that disagree by more than your limits are also written to a separate list. W1's count of 12 isn't on it, because
+the configuration says that citation counts may differ. [Why tesci keeps disagreements](why-disagreements-are-kept.md)
+explains what the list is for.
 
 ## When limits aren't enough
 
