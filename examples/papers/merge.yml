@@ -1,0 +1,41 @@
+description: >
+  "Merge the made-up Web of Science and Scopus samples in this folder. See docs/tutorial.md."
+
+join:
+  similarity: yes
+  similarity_config:
+    merge:
+      id_columns:
+        first: "UT"
+        second: "EID"
+      columns:
+        # into_ is the column name in the first --src, from_ the name in the second.
+        - from_: "Title"
+          into_: "Article Title"
+          is_reference: yes
+          similarity:
+            above: 90
+            cutoff: 70
+            preprocess: yes
+        - from_: "Year"
+          into_: "Publication Year"
+          similarity:
+            scorer: numeric
+            within: 0
+            at_most: 1
+        - from_: "DOI"
+          into_: "DOI"
+          similarity:
+            above: 100
+            cutoff: 100
+            preprocess: yes
+        - from_: "Cited by"
+          into_: "Times Cited"
+          similarity:
+            scorer: numeric
+            within: 1000
+      reconcile:
+        enabled: yes
+        prefer: first
+        field_rules:
+          "times cited": max

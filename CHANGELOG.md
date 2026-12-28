@@ -24,6 +24,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Adjudicate: `--conflicts` has a local model suggest how to settle each conflict of a merge. The
   suggestions show up in `tesci similarity review --annotations`.
 - Example 12, deduplicating the AIDA radiocarbon sample against itself.
+- Documentation in `docs/`: a tutorial, how-to guides, reference and explanation, with a made-up sample
+  of papers in `examples/papers/`.
 
 ## Fixed
 

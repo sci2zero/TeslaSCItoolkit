@@ -34,7 +34,7 @@ tesci similarity merge --src examples/radiocarbon/aida-sample.csv
 ```
 
 It lists two pairs in `config-final-conflicts.csv`: `R-98`, entered with two ages, and `LTL-201A` with
-`LTL-201a`, which are different dates. The project's main [README](../../README.md) shows how to review them.
+`LTL-201a`, which are different dates. The [tutorial](../../docs/tutorial.md#6-settle-the-disagreement) shows how to review them.
 
 ## Distance scorers
 

@@ -11,7 +11,6 @@ from __future__ import annotations
 import shutil
 
 import pandas as pd
-import pytest
 
 
 def _load_example(repo_root, tesci_project, config_name: str, data_name: str, data_subdir: str) -> None:
@@ -41,13 +40,6 @@ def test_example_02_adult_count_aggregate_and_sort(repo_root, tesci_project, ci_
     assert actual["income"].tolist() == expected["income"].tolist()
 
 
-@pytest.mark.known_bug
-@pytest.mark.xfail(
-    strict=True,
-    reason="examples/03 uses `grouped: age` as a bare string for 3 of its 5 aggregates; "
-    "the grouped-column flatten iterates it character-by-character and KeyErrors "
-    "(see test_aggregations.py::test_grouped_as_bare_string_is_supported).",
-)
 def test_example_03_multiple_aggregations(repo_root, tesci_project, ci_env):
     _load_example(repo_root, tesci_project, "03-config-multiple-aggregations.yml", "simple.csv", "simple")
 
