@@ -27,8 +27,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Documentation in `docs/`: a tutorial, how-to guides, reference and explanation, with a made-up sample
   of papers in `examples/papers/`.
 
+- Join: `tesci join` adds a join of tables on equal values to the configuration.
+- Aggregate: `distinct` counts different values, and `count` works without a group.
+- Example `papers/merge-three.yml`, merging three sources in one run.
+
+## Changed
+
+- Similarity: `tesci similarity suggest` takes the two tables with `--src` instead of reading them from the
+  configuration, and prints column pairs to copy into it.
+- Join: `join.fuzzy` is refused. It stopped in a debugger before. Use `tesci similarity merge`.
+
 ## Fixed
 
+- Similarity: three or more sources can be merged in one run, with a `stage_` for each merge. A configuration
+  whose stages don't fit the number of sources is refused.
+- Similarity: a table that has both the `into_` and the `from_` name of a column no longer crashes the merge.
+- Join: `join.src` works, and blank values are not joined to each other.
+- Start: `tesci start` creates `.tesci/config.yml` if there is none, and changes only the settings it is given.
+- Aggregate: `grouped` can be a single name.
 - Similarity: `preprocess.replace` strips a URL prefix mapped to nothing, so
   `"https://doi.org/": ""` now works. Other replacements still apply to whole values only.
 - Download: OpenAlex results are requested in a stable order, repeated work ids are dropped, and a

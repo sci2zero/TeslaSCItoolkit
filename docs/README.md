@@ -31,7 +31,7 @@ Look things up here.
 
 - [Configuration](reference/configuration.md): every setting and its default.
 - [Output files](reference/output-files.md): what a merge writes, column by column.
-- [Commands](reference/commands.md): what each command is for, and which ones don't work yet.
+- [Commands](reference/commands.md): what each command is for, and its options.
 
 ## Explanation
 

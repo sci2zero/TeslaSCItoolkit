@@ -17,6 +17,10 @@ replaces the files of the run before.
 | `config-final-conflicts-decisions.json` | Your decisions, saved as you make them |
 | `config-final-reconciled-reviewed.csv` | The merged table with your decisions applied |
 
+When you merge three or more sources in one run, every stage but the last writes its own
+`config-stage_1_merged-reconciled.csv`, `-conflicts.csv` and `-pairs.csv`, with the number of the stage. The match
+files are those of the last stage.
+
 ## Reconciled table
 
 One row per record after merging. It has all columns of the first table, then those only the second table has.

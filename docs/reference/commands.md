@@ -9,8 +9,18 @@ Matches and combines two tables, or finds duplicates in one. Writes the [output 
 
 | Option | Meaning |
 |--|--|
-| `-s`, `--src` | A table to read. Give one to find duplicates, or two to merge: first the one with the `into_` names |
+| `-s`, `--src` | A table to read. Give one to find duplicates, or two to merge: first the one with the `into_` names. For more than two, the configuration needs [stages](configuration.md#stages) |
 | `-d`, `--dest` | An existing folder for the output. Default: `.tesci` |
+
+## tesci similarity suggest
+
+Suggests which columns of two tables to compare. It takes up to 20 different texts from each column of the first
+table and looks for them in the second. A pair of columns is listed when at least half of them are found. Numbers
+are not considered. Copy the names you agree with into your configuration.
+
+| Option | Meaning |
+|--|--|
+| `-s`, `--src` | The two tables, in the same order as for `merge`. Required |
 
 ## tesci similarity review
 
@@ -98,14 +108,25 @@ Saves the results of an [OpenAlex query](../how-to/download-from-openalex.md) as
 |--|--|
 | `-d`, `--dest` | File name to write in `.tesci`. Default: `dest` in the configuration |
 
+## tesci join
+
+Adds a [join on equal values](configuration.md#join-on-equal-values) to the configuration, for `preview` and
+`apply` to use. Nothing is saved if the tables can't be joined that way.
+
+| Option | Meaning |
+|--|--|
+| `-s`, `--src` | File name of a table in `.tesci`. Give two or more. Required |
+| `-c`, `--columns` | The columns that must be equal, separated by commas. Default: all columns that every table has |
+| `--how` | Which rows to keep: `left`, `inner`, `right` or `outer`. Default: `left` |
+
 ## Summaries and publishing
 
-These use the table named under `data` in the configuration. See
+These use the table named under `data` in the configuration, or the tables added with `tesci join`. See
 [Summarise and publish a table](../how-to/summarise-and-publish.md).
 
 | Command | Meaning |
 |--|--|
-| `tesci start` | Sets the table to read (`-d`, `--dataset`) and to write (`-o`, `--output-dest`) in the configuration |
+| `tesci start` | Sets the table to read (`-d`, `--dataset`) and to write (`-o`, `--output-dest`) in the configuration. Creates `.tesci/config.yml` if there is none |
 | `tesci aggregate` | Adds a summary to the configuration: a function, then `-c`, `--columns`, `-g`, `--group` and `-a`, `--alias` |
 | `tesci include` | Sets the columns to use, with `--columns` |
 | `tesci preview` | Prints the first ten rows of the result |
@@ -114,11 +135,6 @@ These use the table named under `data` in the configuration. See
 
 ## What doesn't work yet
 
-| Command or setting | What happens | Instead |
+| Setting | What happens | Instead |
 |--|--|--|
-| `tesci start` in a new folder | Fails, because it needs a `.tesci/config.yml` that already has a `data` section | Write the file yourself |
-| `tesci join` | Does nothing | Use `tesci similarity merge` |
-| `join.src`, for joining on equal values | Fails | Use `tesci similarity merge` with `above: 100` and `cutoff: 100` |
-| `tesci similarity suggest` | Needs settings that nothing else uses | Choose the columns yourself |
-| `tesci aggregate distinct`, and `count` without a group | Accepted, but `preview` and `apply` fail | Use `count` with a group |
-| Merging three sources in one run | Fails | [Merge them one after another](../how-to/merge-three-databases.md) |
+| Comparing years or other whole numbers as text (`qratio`) | If the column has a blank in one table, 2020 is read as 2020.0 there and doesn't equal 2020 | Use the `numeric` scorer |

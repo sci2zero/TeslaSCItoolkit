@@ -23,13 +23,6 @@ def test_loads_yaml_content(tesci_project):
     assert config.content == {"data": {"src": "in.csv", "dest": "out.csv"}}
 
 
-@pytest.mark.known_bug
-@pytest.mark.xfail(
-    strict=True,
-    reason="__init__ sets _content = _read_config() or {}, but the `content` property "
-    "re-reads from disk whenever _content is falsy -- including a legitimately empty "
-    "{} -- discarding that fallback and returning None instead.",
-)
 def test_empty_config_file_yields_empty_dict(tesci_project):
     tesci_project.path("config.yml").write_text("")
 
@@ -51,8 +44,6 @@ def test_malformed_yaml_raises_yaml_error(tesci_project):
         Config()
 
 
-@pytest.mark.known_bug
-@pytest.mark.xfail(strict=True, reason="_read_config references self.yaml_file_path, which doesn't exist")
 def test_missing_config_file_raises_file_not_found(tesci_project):
     with pytest.raises(FileNotFoundError):
         Config()
@@ -163,8 +154,6 @@ def test_data_source_loads_join_sources_with_defaults(tesci_project):
     assert len(data.join_sources.sources) == 2
 
 
-@pytest.mark.known_bug
-@pytest.mark.xfail(strict=True, reason="`.get('data', None).get(...)` AttributeErrors when 'data' key is absent")
 def test_data_source_load_without_data_or_join_key_raises_value_error(tesci_project):
     tesci_project.write_config({"description": "no data or join key here"})
 

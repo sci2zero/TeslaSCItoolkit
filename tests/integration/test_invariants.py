@@ -92,8 +92,6 @@ def test_bucket_membership_is_symmetric_in_source_order(tesci_project, captured_
     assert xy_matched == yx_matched == {"Alpha Study"}
 
 
-@pytest.mark.known_bug
-@pytest.mark.xfail(strict=True, reason="tesci/transformations.py:_apply_join_fuzzy has a live breakpoint()")
 def test_shipped_package_has_no_leftover_breakpoints():
     package_dir = Path(tesci.__file__).parent
     offenders = [

@@ -29,7 +29,6 @@ from tesci.linkage import (
 from tesci.markup import strip_markup_text
 from tesci.reconcile import reconcile_and_audit, validate_reconcile_config
 from tesci.scripts.context import Config, DataSource, JoinSource, Reader
-from tesci.types import FuzzyColumnCandidates, MatchesPerColumn
 
 logging.basicConfig(level=logging.INFO, format="%(message)s")
 logger = logging.getLogger(__name__)
@@ -42,55 +41,41 @@ class MergeState(Enum):
     NO_MATCH = 3
 
 
-def suggest():
-    config = Config()
+SUGGEST_SAMPLE = 20
+SUGGEST_SCORE = 90
 
-    if "fuzzy" not in config.content.get("join", {}).keys():
-        logging.info(
-            "No fuzzy transformations to apply to the dataset. Are you using a config file that has fuzzy transformations?"
-        )
-        return
 
-    data = DataSource.get()
+def _text_values(column: pd.Series) -> list[str]:
+    """The distinct texts of a column, prepared for comparison, in order of appearance."""
+    texts = (utils.default_process(v) for v in column if isinstance(v, str))
+    return [text for text in dict.fromkeys(texts) if text]
 
-    if data.join_sources is None:
-        logging.info("Please update config.yml to use a join with multiple datasets.")
-        return
 
-    if len(data.join_sources.sources) < 2:
-        raise ValueError("Fuzzy join requires at least two sources.")
+def suggest(first_src: Path, second_src: Path) -> list[dict]:
+    """The columns of two tables that seem to hold the same thing, judged by their values.
 
-    df1 = data.join_sources.sources[0].df
-    df2 = data.join_sources.sources[1].df
-
-    matches = MatchesPerColumn()
-    for col1 in df1.columns:
-        print("[df1] Processing column: ", col1)
-        for data1 in df1[col1][1:20]:
-            for col2 in df2.columns:
-                try:
-                    score = process.extractOne(
-                        data1,
-                        df2[col2],
-                        scorer=fuzz.QRatio,
-                        processor=utils.default_process,
-                    )
-                    if score[1] < 90:
-                        continue
-
-                    matches.column_candidates.setdefault(col1, []).append(
-                        FuzzyColumnCandidates(
-                            column=col2, reference_data=data1, fuzzy_matches=score
-                        )
-                    )
-                except TypeError:
-                    pass
-    matched_columns = []
-    for col1, candidates in matches.column_candidates.items():
-        if len(candidates) == 0:
+    For a sample of each text column of the first table, count the values that the second table's
+    columns have too, give or take small differences. A column is suggested when at least half of
+    the sample is found. Numbers are left out, since unrelated columns often share them.
+    """
+    first, second = (Reader(Path(src)).df for src in (first_src, second_src))
+    candidates = {name: values for name in second.columns if (values := _text_values(second[name]))}
+    suggestions = []
+    for into in first.columns:
+        sample = _text_values(first[into])[:SUGGEST_SAMPLE]
+        if not sample:
             continue
-        matched_columns.append((col1, candidates[0].column))
-    print("Matched columns: ", matched_columns)
+        found = {
+            from_: sum(
+                process.extractOne(value, values, scorer=fuzz.QRatio, score_cutoff=SUGGEST_SCORE) is not None
+                for value in sample
+            )
+            for from_, values in candidates.items()
+        }
+        best = max(found, key=found.get, default=None)
+        if best is not None and found[best] * 2 >= len(sample):
+            suggestions.append({"from_": best, "into_": into, "found": found[best], "sampled": len(sample)})
+    return suggestions
 
 
 def safe_cast_to_str(df, col):
@@ -98,7 +83,7 @@ def safe_cast_to_str(df, col):
         # pandas 3 keeps missing values as NaN through astype(str), where pandas 2
         # wrote the string "nan". The merge depends on the string: its `== "nan"`
         # guards look for it, and extractOne returns None for a NaN query.
-        df[col] = df[col].astype(str).fillna("nan")
+        df[col] = df[col].astype(str).where(df[col].notna(), "nan")
 
 
 def _strip_substring(df, col, text):
@@ -372,32 +357,71 @@ def merge(sources: list[Path] | None, dest: Path | None):
         sources = [sources[0], sources[0]]
 
     if len(sources) > 2:
-        if "multi_stage" not in config.content.get("join", {}).keys():
+        if not config.content["join"].get("multi_stage", False):
             raise ValueError("More than two sources provided. Please set multi_stage join to True in the config file and add appropriate stage_ prefixes.")
 
     if config.content.get("join", {}).get("multi_stage", False) and len(sources) == 2:
         raise ValueError("Two sources provided. Please set multi_stage join to False in the config file and remove stage_ prefixes.")
 
 
-    first_src = sources[0]
-    second_src = sources[1]
-
-    max_stage_num = _get_multi_stage_nums(config)
     is_staged = _has_stage_config(config)
-    name_override = "config-final.xls"
+    n_merges = len(sources) - 1
+    if is_staged or n_merges > 1:
+        _validate_stages(config, n_merges)
 
-    for i in range(0, max_stage_num):
-        if i+1 != max_stage_num:
-            name_override = f"config-stage_{i+1}_merged.xls"
-        elif i+1 == max_stage_num:
-            name_override = "config-final.xls"
-        if i != 0:
-            first_src = sources[i+1]
-            second_src = DataSource.get_file_path(Config(), name_override=name_override)
+    combined = None
+    for number, src in enumerate(sources[1:], start=1):
         # A flat config keeps its columns directly under `merge`, with no `stage_N`
         # key to look up, so the stage number must not be passed through.
-        stage = i + 1 if is_staged else None
-        _merge_two_sources(first_src, second_src, config, stage=stage, save_to_disk_name_override=name_override, dest=dest, self_dedup=self_dedup)
+        stage = number if is_staged else None
+        is_last = number == n_merges
+        first, second = (sources[0], src) if number == 1 else _orient_stage(combined, src, config, number)
+        combined = _merge_two_sources(
+            first,
+            second,
+            config,
+            stage=stage,
+            save_to_disk_name_override="config-final.xls" if is_last else f"config-stage_{number}_merged.xls",
+            dest=dest,
+            self_dedup=self_dedup,
+            is_last=is_last,
+        )
+
+
+def _validate_stages(config, n_merges: int) -> None:
+    merge_section = config.content["join"]["similarity_config"]["merge"]
+    expected = [f"stage_{n}" for n in range(1, n_merges + 1)]
+    found = sorted(key for key in merge_section if key.startswith("stage_"))
+    if found != sorted(expected):
+        raise ValueError(
+            f"Merging {n_merges + 1} sources needs exactly these stages under merge: {', '.join(expected)}. "
+            f"The config has {', '.join(found) or 'none'}."
+        )
+    for name in expected:
+        if not (merge_section[name] or {}).get("columns"):
+            raise ValueError(f'{name} needs its "columns" directly under it.')
+
+
+def _stage_settings(config, stage: int | None) -> dict:
+    """The merge settings, where a stage's own take precedence over the ones all stages share."""
+    shared = config.content["join"]["similarity_config"]["merge"]
+    return shared if stage is None else {**shared, **shared[f"stage_{stage}"]}
+
+
+def _orient_stage(combined: pd.DataFrame, src: Path, config, stage: int) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """The table merged so far and the next source, the one with the ``into_`` columns first."""
+    settings = _stage_settings(config, stage)
+    columns, decision = settings["columns"], settings.get("decision")
+    added = Reader(Path(src)).df.rename(columns=str.lower)
+    missing = missing_columns(combined, added, columns, decision)
+    if not missing:
+        return combined, added
+    if not missing_columns(added, combined, columns, decision):
+        return added, combined
+    raise ValueError(
+        f"stage_{stage} names columns that the tables do not have: {', '.join(missing)}. "
+        "The first source is the table merged so far, and the second is the one this stage adds."
+    )
 
 
 def _resolve_config_relative_path(raw_path: str | Path) -> Path:
@@ -689,17 +713,14 @@ def _self_dedup_buckets(
     return buckets
 
 
-def _merge_two_sources(first_src: Path, second_src: Path, config: Config, stage: int | None, save_to_disk_name_override: str | None, dest: Path | None, self_dedup: bool = False):
-    if stage is not None:
-        merge_section = config.content["join"]["similarity_config"]["merge"][f"stage_{stage}"]
-        columns = merge_section["columns"]
-    else:
-        merge_section = config.content["join"]["similarity_config"]["merge"]
-        columns = merge_section["columns"]
+def _merge_two_sources(first_src: Path | pd.DataFrame, second_src: Path | pd.DataFrame, config: Config, stage: int | None, save_to_disk_name_override: str | None, dest: Path | None, self_dedup: bool = False, is_last: bool = True) -> pd.DataFrame | None:
+    """Merge two sources and write the output files. Returns the combined table, if there is one.
 
-    # Settings directly under merge apply to every stage that does not set its own.
-    shared_section = config.content["join"]["similarity_config"]["merge"]
-    settings = {**shared_section, **merge_section}
+    When it is not the last merge of a run, the combined table is made even if the config does
+    not ask for it, because the next merge continues from it.
+    """
+    settings = _stage_settings(config, stage)
+    columns = settings["columns"]
     drop_duplicates = settings.get("drop_duplicates")
     id_columns = settings.get("id_columns") or {}
     decision_cfg = settings.get("decision")
@@ -716,10 +737,9 @@ def _merge_two_sources(first_src: Path, second_src: Path, config: Config, stage:
         decision_cfg = decision_cfg or {}
 
     if first_src is not None and second_src is not None:
-        first_src = Path(first_src)
-        second_src = Path(second_src)
-        df1 = JoinSource(Reader(first_src).load(), None).df
-        df2 = JoinSource(Reader(second_src).load(), None).df
+        df1, df2 = (
+            src if isinstance(src, pd.DataFrame) else Reader(Path(src)).df for src in (first_src, second_src)
+        )
     else:
         # FIXME: when src is specified through config
         data = DataSource.get()
@@ -748,7 +768,7 @@ def _merge_two_sources(first_src: Path, second_src: Path, config: Config, stage:
             or bool(decision_cfg.get("exact_blocking_columns"))
         )
     )
-    reconcile_enabled = bool(reconcile_cfg and reconcile_cfg.get("enabled", True))
+    reconcile_enabled = not is_last or bool(reconcile_cfg and reconcile_cfg.get("enabled", True))
 
     if use_statistical_pipeline:
         _require_columns(df1, df2, columns, decision_cfg)
@@ -1101,9 +1121,9 @@ def _merge_two_sources(first_src: Path, second_src: Path, config: Config, stage:
     merged_df = pd.concat([merged_exact_df, merged_suggested_df])
 
     def _to_into_schema(row: pd.Series) -> pd.Series:
-        for column in columns:
-            row = row.rename(dict(_column_pairs(column)))
-        return row
+        # A first-source row has the into_ names already, and may have a column with a from_ name too.
+        names = {f: i for column in columns for f, i in _column_pairs(column) if i not in row.index}
+        return row.rename(names)
 
     exact_matches_series = [_to_into_schema(t[0]) for t in exact_matches]
     suggested_matches_series = [_to_into_schema(t[0]) for t in suggested_matches]
@@ -1195,8 +1215,11 @@ def _merge_two_sources(first_src: Path, second_src: Path, config: Config, stage:
             self_dedup=self_dedup,
         )
         stem = Path(name_override).stem
-        reconciled_name = reconcile_cfg.get("output") or f"{stem}-reconciled.csv"
-        conflicts_name = reconcile_cfg.get("conflicts_output") or f"{stem}-conflicts.csv"
+        shared = config.content["join"]["similarity_config"]["merge"].get("reconcile")
+        # File names that all stages share are for the last one, or the stages would overwrite each other.
+        naming = {} if not is_last and reconcile_cfg is shared else reconcile_cfg or {}
+        reconciled_name = naming.get("output") or f"{stem}-reconciled.csv"
+        conflicts_name = naming.get("conflicts_output") or f"{stem}-conflicts.csv"
         DataSource.save_to_file(
             reconciled_df,
             Config(),
@@ -1210,15 +1233,8 @@ def _merge_two_sources(first_src: Path, second_src: Path, config: Config, stage:
             path_override=path_override,
         )
         pp.pprint(rec_summary)
-
-
-def _get_multi_stage_nums(config) -> int:
-    """
-    Multi stages (if any) are nested in similarity_config.merge.stage_* keys. This function returns the maximum stage number.
-    """
-    join_config = config.content.get("join", {})
-    stages_config = join_config.get("similarity_config", {}).get("merge", {}).keys()
-    return max((int(stage.split("_")[1]) for stage in stages_config if "stage_" in stage), default=1)
+        return reconciled_df
+    return None
 
 
 def _has_stage_config(config) -> bool:

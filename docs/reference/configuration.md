@@ -8,6 +8,7 @@ environment variable to its name.
 |--|--|
 | [`join`](#join) | `tesci similarity merge` and `train` |
 | [`data`, `aggregate`, `include`, `sort`](#summaries) | `tesci preview` and `apply` |
+| [`join.src`](#join-on-equal-values) | `tesci preview` and `apply` |
 | [`release`](#release) | `tesci release` |
 | [`download`](#download) | `tesci download` |
 | `description` | Nothing. It is a note for people |
@@ -134,9 +135,17 @@ A blank never wins over a value, whatever the rule.
 
 ### Stages
 
-`multi_stage` and `stage_1`, `stage_2` and so on are meant to merge more than two sources in one run. They
-currently fail with three or more sources. [Merge three databases](../how-to/merge-three-databases.md) shows
-what to do instead.
+To merge more than two sources in one run, set `multi_stage: yes` under `join`, and put one stage for each merge
+under `merge`. Three sources need `stage_1` and `stage_2`. See
+[Merge three databases](../how-to/merge-three-databases.md#do-it-in-one-run).
+
+- `stage_1` merges the first two sources. Each later stage merges the table combined so far with the next source.
+- A stage has its own `columns`. All other settings can be in a stage, or directly under `merge` for every stage
+  that doesn't have them.
+- From `stage_2` on, `into_` can name the columns of the combined table or those of the added source, as long as
+  `from_` names the other's. "First" is the one with the `into_` names, and the result uses its names.
+- Every stage but the last writes its combined table even without `reconcile`, because the next one needs it.
+- `output` and `conflicts_output` directly under `merge` name the files of the last stage only.
 
 ## Summaries
 
@@ -155,7 +164,7 @@ sort:
 
 | Setting | Meaning |
 |--|--|
-| `data.src` | The table to read, in `.tesci` |
+| `data.src` | The table to read, in `.tesci`. Leave it out to [join tables](#join-on-equal-values) |
 | `data.dest` | The table to write, in `.tesci`. The ending decides the format: `.csv` or `.xlsx` |
 | `aggregate` | A list of summaries, each with the settings below |
 | `include` | The columns to use. Without `aggregate`, the output has only these columns |
@@ -165,10 +174,32 @@ sort:
 |--|--|
 | `alias` | Name of the new column |
 | `columns` | A list with the column to summarise |
-| `function` | `sum`, `avg`, `max` or `min`, or `count` together with `grouped` |
-| `grouped` | A list of columns to group by. It must be a list, even for one column |
+| `function` | `sum`, `avg`, `max`, `min`, `count` for the number of rows, or `distinct` for the number of different values. `distinct` leaves out blanks, and with several columns it counts combinations |
+| `grouped` | The columns to group by |
 
 Column names here must match the table exactly, including upper and lower case.
+
+### Join on equal values
+
+Instead of reading one table with `data.src`, `preview` and `apply` can join several:
+
+```yaml
+data:
+  dest: joined.csv
+join:
+  src: [people.csv, salaries.csv]
+  columns: [email]
+  how: left
+```
+
+| Setting | Default | Meaning |
+|--|--|--|
+| `join.src` | Required | Two or more tables, in `.tesci` |
+| `join.columns` | All columns that every table has | The columns that must be equal. A blank doesn't equal another blank |
+| `join.how` | `left` | Which rows to keep: `inner` keeps rows found in both tables, `left` all of the first table's, `right` all of the second's, and `outer` all of them |
+
+If a table has another column with the same name as an earlier table, its number is added: `salary_2` comes from
+the second table.
 
 ## Release
 

@@ -72,6 +72,9 @@ def _run(project, line: str) -> str:
     if program == "cp":
         shutil.copy(*arguments)
         return ""
+    if program == "rm":
+        Path(*arguments).unlink()
+        return ""
     assert program == "tesci", f"do not know how to run: {line}"
     if arguments[:2] == ["similarity", "review"]:
         _keep_first(arguments[2:])

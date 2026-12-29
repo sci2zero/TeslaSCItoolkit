@@ -10,6 +10,9 @@ tesci yet, do the [tutorial](../tutorial.md) first.
   This is your *reference column*.
 - Pick two or three more columns to confirm a match, such as a year or a DOI.
 
+If you aren't sure which columns belong together, `tesci similarity suggest --src first.csv --src second.csv`
+lists the text columns that share values.
+
 ## 2. Write the configuration
 
 In the folder where you will run tesci, create a folder named `.tesci` with a file named `config.yml` in it.

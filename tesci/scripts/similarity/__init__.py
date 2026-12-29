@@ -179,7 +179,23 @@ def review(conflicts, src, reconciled, annotations, decisions, out, port, no_bro
         raise click.ClickException(str(e)) from e
 
 
+@click.option(
+    "-s",
+    "--src",
+    required=True,
+    multiple=True,
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    help="The two tables you want to merge, in the same order as for merge",
+)
 @similarity_cli.command()
-def suggest():
-    """Suggest transformations to apply to the dataset"""
-    similarity.suggest()
+def suggest(src):
+    """Suggest which columns of two tables to compare, by looking for shared text values."""
+    if len(src) != 2:
+        raise click.UsageError("Provide two sources: --src <into_side> --src <from_side>.")
+    suggestions = similarity.suggest(*src)
+    if not suggestions:
+        click.echo("No columns with similar text were found.")
+        return
+    for s in suggestions:
+        click.echo(f"- from_: {json.dumps(s['from_'], ensure_ascii=False)}")
+        click.echo(f"  into_: {json.dumps(s['into_'], ensure_ascii=False)}  # {s['found']} of {s['sampled']} sampled values found")

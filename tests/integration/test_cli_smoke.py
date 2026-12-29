@@ -68,12 +68,6 @@ def test_apply_runs_without_prompt_under_ci_env(tesci_project, ci_env):
     assert tesci_project.exists("out.csv")
 
 
-@pytest.mark.known_bug
-@pytest.mark.xfail(
-    strict=True,
-    reason="Config() (called from Config.init, called from `tesci start`) requires "
-    "config.yml to already exist, so `start` on a brand-new project can't create one.",
-)
 def test_start_initializes_a_brand_new_project(tesci_project):
     result = tesci_project.run("start", "-d", "in.csv", "-o", "out.csv")
 
