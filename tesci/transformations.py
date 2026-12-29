@@ -1,11 +1,11 @@
 import logging
-import pandas as pd
 import attrs
+import numpy as np
+import pandas as pd
 
 from typing import Any
-from rapidfuzz import process, fuzz, utils
-from tesci.scripts.context import DataSource, Config
-from tesci.types import Aggregate, FuzzyColumnCandidates, MatchesPerColumn
+from tesci.scripts.context import Config, DataSource, Reader
+from tesci.types import Aggregate
 
 logging.basicConfig(level=logging.INFO, format="%(message)s")
 logger = logging.getLogger(__name__)
@@ -29,6 +29,24 @@ def aggregate(
         aggregate_dict["grouped"] = group
 
     config.content["aggregate"].append(aggregate_dict)
+    config.write()
+
+
+def join(sources: list[str], columns: list[str] | None, how: str) -> None:
+    """Store a join of tables on equal values in the config, once it is known to work."""
+    config = Config()
+    if (config.content.get("data") or {}).get("src"):
+        raise ValueError(
+            f"The configuration already reads one table, {config.content['data']['src']}. "
+            "Remove src under data to join tables instead."
+        )
+    settings = {"src": sources, "how": how}
+    if columns:
+        settings["columns"] = columns
+    previous = config.content.get("join") or {}
+    kept = {key: value for key, value in previous.items() if key not in ("src", "how", "columns", "fuzzy")}
+    config.content["join"] = {**kept, **settings}
+    _join_tables([Reader(source).df for source in sources], columns, how, names=sources)
     config.write()
 
 
@@ -66,7 +84,7 @@ def include(columns: list[str]) -> None:
 
 def validate_columns(data: DataSource, columns: list[str]) -> None:
     """Validates that the columns exist in the dataset."""
-    df_columns = data.source.load().columns.tolist()
+    df_columns = _load(data).columns.tolist()
 
     for column in columns:
         if column not in df_columns:
@@ -90,13 +108,13 @@ def preview_dataset(data: DataSource, config: Config) -> None:
 
     sort = config.content.get("sort")
 
-    df = _apply_join(data) if data.join_sources is not None else data.source.load()
+    df = _load(data)
 
     if columns is not None:
         df = _apply_include(df, columns)
     elif aggregations is not None:
         # Include columns are missing, so we need to include the columns that are aggregated
-        columns = [aggregation["columns"] for aggregation in aggregations]
+        columns = [_as_list(aggregation["columns"]) for aggregation in aggregations]
         # Flatten to turn into a plain list
         columns = [item for sublist in columns for item in sublist]
 
@@ -104,6 +122,20 @@ def preview_dataset(data: DataSource, config: Config) -> None:
     df = _apply_sort(df, sort)
 
     return df
+
+
+def _as_list(value: str | list[str]) -> list[str]:
+    return [value] if isinstance(value, str) else list(value)
+
+
+def _count_distinct(df: pd.DataFrame, columns: list[str], group: list[str] | None) -> pd.Series | int:
+    """How many different values, or combinations of values, there are. Blanks are not counted."""
+    names = list(dict.fromkeys([*(group or []), *columns]))
+    rows = df[names].dropna(subset=columns).drop_duplicates()
+    if group is None:
+        return len(rows)
+    every_group = df.groupby(group).size().index
+    return rows.groupby(group).size().reindex(every_group, fill_value=0)
 
 
 def _apply_aggregations(
@@ -115,20 +147,20 @@ def _apply_aggregations(
 
     data = {}
     for aggregation in aggregations:
-        aggregation["columns"] = (
-            aggregation["columns"][0]
-            if len(aggregation["columns"]) == 1
-            else aggregation["columns"]
-        )
-        if aggregation.get("grouped") is not None:
-            df_aggregate = df.groupby(aggregation["grouped"])[aggregation["columns"]]
+        names = _as_list(aggregation["columns"])
+        selected = names[0] if len(names) == 1 else names
+        group = _as_list(aggregation["grouped"]) if aggregation.get("grouped") is not None else None
+        if group is not None:
+            df_aggregate = df.groupby(group)[selected]
         else:
             # without groupby, expected aggregate function is applied to a single column
-            df_aggregate = df[aggregation["columns"]]
+            df_aggregate = df[selected]
 
         match aggregation["function"]:
             case "count":
-                unmerged = df_aggregate.size()
+                unmerged = len(df_aggregate) if group is None else df_aggregate.size()
+            case "distinct":
+                unmerged = _count_distinct(df, names, group)
             case "sum":
                 unmerged = df_aggregate.sum()
             case "avg":
@@ -140,13 +172,13 @@ def _apply_aggregations(
             case _:
                 raise ValueError(f"Function {aggregation['function']} not supported.")
 
-        if aggregation.get("grouped") is not None:
+        if group is not None:
             if isinstance(unmerged, pd.Series):
                 unmerged = unmerged.reset_index(name=aggregation["alias"])
-                df = df.merge(unmerged, on=aggregation["grouped"])
+                df = df.merge(unmerged, on=group)
             else:
                 unmerged = unmerged.reset_index()
-                df = df.merge(unmerged, on=aggregation["grouped"])
+                df = df.merge(unmerged, on=group)
         elif columns is not None:
             df[aggregation["alias"]] = unmerged
         else:
@@ -157,7 +189,7 @@ def _apply_aggregations(
         df = pd.DataFrame(data)
 
     aggregated_aliases_columns = [aggregation["alias"] for aggregation in aggregations]
-    grouped_columns = [aggregation["grouped"] for aggregation in aggregations if aggregation.get("grouped") is not None]
+    grouped_columns = [_as_list(aggregation["grouped"]) for aggregation in aggregations if aggregation.get("grouped") is not None]
     # Flatten to turn into a plain list
     grouped_columns = [item for sublist in grouped_columns for item in sublist]
 
@@ -169,93 +201,57 @@ def _apply_aggregations(
     return df
 
 
-def _apply_join(data: DataSource) -> pd.DataFrame:
-    """Applies the join to the dataframe."""
-    if not data.join_sources.fuzzy:
-        return _apply_join_strict(data)
+def _load(data: DataSource) -> pd.DataFrame:
+    """The table the config names, or the tables it names joined into one."""
+    if data.join_sources is None:
+        return data.source.load()
+    if data.join_sources.fuzzy:
+        raise ValueError(
+            "join.fuzzy is not supported. To combine tables whose values are only similar, "
+            "use tesci similarity merge."
+        )
+    sources = data.join_sources.sources
+    names = data.config.content["join"]["src"]
+    return _join_tables([s.df for s in sources], sources[0].columns, data.join_sources.how, names)
+
+
+JOIN_KINDS = ("left", "inner", "right", "outer")
+
+
+def _join_tables(
+    tables: list[pd.DataFrame], columns: str | list[str] | None, how: str, names: list[str]
+) -> pd.DataFrame:
+    """Join tables one after another, on ``columns`` or else on every column they all have.
+
+    A blank never equals another blank. A column that an earlier table already has gets the
+    number of its table: ``salary_2`` comes from the second one.
+    """
+    if len(tables) < 2:
+        raise ValueError("A join needs at least two tables.")
+    if how not in JOIN_KINDS:
+        raise ValueError(f'Unknown join "{how}". Use one of {", ".join(JOIN_KINDS)}.')
+    if columns:
+        columns = _as_list(columns)
     else:
-        return _apply_join_fuzzy(data)
+        columns = [c for c in tables[0].columns if all(c in table.columns for table in tables)]
+        if not columns:
+            raise ValueError("The tables have no column in common to join on.")
+    for name, table in zip(names, tables):
+        missing = [c for c in columns if c not in table.columns]
+        if missing:
+            raise ValueError(f"{name} has no column to join on named {', '.join(missing)}.")
 
-
-def _apply_join_strict(data: DataSource) -> pd.DataFrame:
-    df = None
-    for join_source in data.join_sources:
-        current_df = join_source.df
-        if df is None:
-            df = current_df
-            continue
-        df = df.merge(current_df, on=join_source.columns, how=join_source.how)
-    return df
-
-
-def _apply_join_fuzzy(data: DataSource) -> pd.DataFrame:
-    if len(data.join_sources.sources) < 2:
-        raise ValueError("Fuzzy join requires at least two sources.")
-
-    df1 = data.join_sources.sources[0].df
-    df2 = data.join_sources.sources[1].df
-
-    matches = MatchesPerColumn()
-    # col1 = "Authors"
-    # TODO: specify in config.yml which columns and with what score to merge data
-    for col1 in df1.columns:
-        print("[df1] Processing column: ", col1)
-        for data1 in df1[col1][1:20]:
-            for col2 in df2.columns:
-                try:
-                    score = process.extractOne(
-                        data1,
-                        df2[col2],
-                        scorer=fuzz.QRatio,
-                        processor=utils.default_process,
-                    )
-                    if score[1] < 80:
-                        continue
-
-                    matches.column_candidates.setdefault(col1, []).append(
-                        FuzzyColumnCandidates(
-                            column=col2, reference_data=data1, fuzzy_matches=score
-                        )
-                    )
-                except TypeError:
-                    pass
-    matched_columns = []
-    for col1, candidates in matches.column_candidates.items():
-        if len(candidates) == 0:
-            continue
-        matched_columns.append((col1, candidates[0].column))
-
-    breakpoint()
-    # merge data from df2 with data from df1
-    # however, only the data from df2 that has a fuzz qratio over 80 should get merged
-    for col1, col2 in matched_columns:
-        print('[df1] Merging column: "', col1, '" with column: "', col2 + '"')
-        for data1 in df1[col1]:
-            score = process.extractOne(
-                data1,
-                df2[col2],
-                scorer=fuzz.QRatio,
-                processor=utils.default_process,
-            )
-            try:
-                if score[1] < 80:
-                    continue
-            except TypeError:
-                continue
-
-            df1[col1] = df1[col1].replace(data1, score[0])
-
-    # breakpoint()
-    # cascade all other columns from df2 to df1
-    for col in df2.columns:
-        if col in df1.columns or col in matched_columns:
-            continue
-        print("[df1] Cascading column: ", col)
-        df1[col] = df2[col]
-
-    return df1
-    # if col not in df_2.columns:
-    #     df_2[col] = None
+    joined = tables[0]
+    for number, table in enumerate(tables[1:], start=2):
+        taken = set(joined.columns)
+        table = table.rename(columns={c: f"{c}_{number}" for c in table.columns if c in taken and c not in columns})
+        # pandas joins blanks to each other, so every blank key gets a number of its own.
+        sides = []
+        for side, sign in ((joined, 1), (table, -1)):
+            blank = side[columns].isna().any(axis=1)
+            sides.append(side.assign(_tesci_blank=blank * np.arange(1, len(side) + 1) * sign))
+        joined = sides[0].merge(sides[1], on=[*columns, "_tesci_blank"], how=how).drop(columns="_tesci_blank")
+    return joined
 
 
 def _apply_include(df: pd.DataFrame, columns: list[str]) -> pd.DataFrame:

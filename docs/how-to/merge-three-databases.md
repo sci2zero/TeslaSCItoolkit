@@ -1,10 +1,11 @@
 # Merge three databases
 
-Merge two sources first, then merge the result with the third. This guide continues from the
-[tutorial](../tutorial.md) and adds OpenAlex to the reviewed Web of Science and Scopus table.
+Merge two sources first, then merge the result with the third. Steps 1 to 3 do this one merge at a time, so
+you can settle the disagreements of the first merge before it feeds into the second. If you would rather
+review at the end, you can [do it in one run](#do-it-in-one-run).
 
-> The `multi_stage` setting is meant to do this in one run, but it currently fails with three or more
-> sources. The steps below work today.
+This guide continues from the [tutorial](../tutorial.md) and adds OpenAlex to the reviewed Web of Science and
+Scopus table.
 
 ## 1. Set the first result aside
 
@@ -53,3 +54,44 @@ The `_tesci_` columns describe only this last merge. Columns with that prefix fr
 out, which is why the sources' own ids are worth keeping.
 
 Repeat steps 1 to 3 for a fourth source.
+
+## Do it in one run
+
+Give `merge` all the sources, and a configuration with one stage for each merge. `stage_1` merges the first two
+sources, and `stage_2` merges the result with the third:
+
+```yaml
+join:
+  similarity: yes
+  multi_stage: yes
+  similarity_config:
+    merge:
+      reconcile:
+        enabled: yes
+      stage_1:
+        columns: []     # as in merge.yml
+      stage_2:
+        columns: []     # as in add-openalex.yml
+```
+
+[merge-three.yml](../../examples/papers/merge-three.yml) is the full version. It still needs the cleaned OpenAlex
+table from step 2:
+
+```bash
+cp examples/papers/merge-three.yml .tesci/config.yml
+tesci similarity merge --src examples/papers/web-of-science.csv --src examples/papers/scopus.csv --src openalex-clean.csv
+```
+
+<!-- check: .tesci/config-final-reconciled.csv -->
+| ut | eid | id | article title | publication year |
+|--|--|--|--|--|
+| W1 | S1 | A1 | Mapping science with open data | 2020 |
+| W4 | | A4 | Peer review under pressure | 2018 |
+| W2 | S2 | | A survey of record linkage methods | 2019 |
+| W3 | | | Citation patterns in small journals | 2021 |
+| | S3 | | Citation patterns in small journals | 2022 |
+| | S5 | | Funding and collaboration networks | 2020 |
+| | | A7 | Tracking Daphnia research over time | 2022 |
+
+W3 and S3 are still two rows, because their years differ and nobody has decided about them. Each stage lists its
+own disagreements, so look in both `config-stage_1_merged-conflicts.csv` and `config-final-conflicts.csv`.

@@ -61,15 +61,15 @@ class DataSource(object):
 
     def load(self) -> Data | list[Data]:
         """Loads the data source."""
-        source_path = self.config.content.get("data", None).get("src", None)
-        join_sources = self.config.content.get("join", None)
-        if not source_path and not join_sources:
+        source_path = (self.config.content.get("data") or {}).get("src")
+        join_sources = self.config.content.get("join") or {}
+        if not source_path and not join_sources.get("src"):
             raise ValueError("No data source found in the config file.")
-        if source_path and join_sources:
+        if source_path and join_sources.get("src"):
             raise ValueError(
                 "You cannot specify both a data source and join sources in the config file."
             )
-        if join_sources is not None and join_sources.get("src", None) is not None:
+        if join_sources.get("src"):
             self.join_sources = JoinSources(
                 sources=[
                     JoinSource(
@@ -91,15 +91,13 @@ class DataSource(object):
     def save_to_file(cls, df, config, name_override=None, path_override=None) -> None:
         """Saves the data source."""
         if name_override is None:
-            dest_name = config.content.get("data", None).get("dest", None)
+            dest_name = config.dest_name
         else:
             dest_name = name_override
         if path_override is not None:
             dest_path = Path(path_override) / Path(dest_name)
         else:
             dest_path = Path.cwd() / Path(CONFIG_HOME) / Path(dest_name)
-        if not dest_path:
-            raise ValueError("No data destination found in the config file.")
         try:
             match dest_path.suffix:
                 case ".xlsx" | ".xls":
@@ -116,7 +114,7 @@ class DataSource(object):
     def get_file_path(cls, config, name_override=None, path_override=None) -> Path:
         """Returns the path to the data source."""
         if name_override is None:
-            dest_name = config.content.get("data", None).get("dest", None)
+            dest_name = config.dest_name
         else:
             dest_name = name_override
         if path_override is not None:
@@ -140,28 +138,31 @@ class Config(object):
             with open(self.config_path, "r") as yaml_file:
                 return yaml.safe_load(yaml_file)
         except FileNotFoundError:
-            print(f"File '{self.yaml_file_path}' not found.")
+            print(f"File '{self.config_path}' not found.")
             raise
         except yaml.YAMLError as e:
             print(f"Error while loading YAML file: {e}")
             raise
 
     @classmethod
-    def init(cls, dataset: str, dest: str) -> None:
-        """Stores the dataset name in the config file."""
+    def init(cls, dataset: str | None, dest: str | None) -> None:
+        """Store the dataset names in the config file, creating the file if there is none."""
+        path = Path.cwd() / CONFIG_HOME / CONFIG_NAME
+        if not path.exists():
+            path.parent.mkdir(exist_ok=True)
+            path.touch()
         config = cls()
-
-        if config.content is None:
-            config.content = {"data": {"src": dataset, "dest": dest}}
-        else:
-            config.content["data"]["src"] = dataset
-            config.content["data"]["dest"] = dest
-        with open(config.config_path, "w") as yaml_file:
-            yaml.safe_dump(config.content, yaml_file, default_flow_style=False)
+        data = dict(config.content.get("data") or {})
+        data.update({key: name for key, name in (("src", dataset), ("dest", dest)) if name is not None})
+        config.content["data"] = data
+        config.write()
 
     @property
     def dest_name(self) -> str:
-        return self.content.get("data", None).get("dest", None)
+        dest = (self.content.get("data") or {}).get("dest")
+        if not dest:
+            raise ValueError("No output file in the config file. Set one with tesci start --output-dest.")
+        return dest
 
     @property
     def destination_path(self) -> Path:
@@ -170,8 +171,6 @@ class Config(object):
 
     @property
     def content(self):
-        if not self._content:
-            self._content = self._read_config()
         return self._content
 
     @content.setter

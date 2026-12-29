@@ -46,13 +46,6 @@ def test_ungrouped_aggregation(function, expected):
     assert out["result"].iloc[0] == pytest.approx(expected)
 
 
-@pytest.mark.known_bug
-@pytest.mark.xfail(
-    strict=True,
-    reason="the 'count' case calls df_aggregate.size() to mirror the grouped path's "
-    "GroupBy.size(), but an ungrouped df_aggregate is a plain Series/DataFrame whose "
-    "'.size' is an int attribute, not a method -- TypeError: 'int' object is not callable.",
-)
 def test_ungrouped_count_counts_rows():
     aggregation = aggregate_entry("result", ["salary"], "count")
 
@@ -110,13 +103,6 @@ def test_unsupported_function_raises_value_error():
         _apply_aggregations(people(), [aggregation], columns=None)
 
 
-@pytest.mark.known_bug
-@pytest.mark.xfail(
-    strict=True,
-    reason="grouped-column flatten assumes 'grouped' is always a list; a bare string "
-    "(`grouped: age`) is iterated "
-    "character-by-character instead.",
-)
 def test_grouped_as_bare_string_is_supported():
     aggregation = aggregate_entry("sum_salary_by_age", ["salary"], "sum", grouped="age")
     expected = PEOPLE.groupby("age")["salary"].sum().reset_index(name="sum_salary_by_age")
@@ -126,18 +112,25 @@ def test_grouped_as_bare_string_is_supported():
     assert_frame_equals_unordered(out, expected, check_dtype=False)
 
 
-@pytest.mark.known_bug
-@pytest.mark.xfail(
-    strict=True,
-    reason="'distinct' is advertised by the CLI (AGGREGATE_FUNCTIONS) but the engine's "
-    "match statement has no case for it.",
-)
 def test_distinct_function_is_supported():
     aggregation = aggregate_entry("distinct_ages", ["age"], "distinct")
 
     out = _apply_aggregations(people(), [aggregation], columns=None)
 
     assert out["distinct_ages"].iloc[0] == PEOPLE["age"].nunique()
+
+
+@pytest.mark.parametrize("columns", [None, ["group", "value", "other"]])
+def test_distinct_by_group_ignores_blanks_and_keeps_groups_without_values(columns):
+    df = pd.DataFrame({"group": ["a", "a", "a", "b"], "value": ["x", "x", None, None], "other": [1, 2, 3, 4]})
+    aggregations = [
+        aggregate_entry("values", ["value"], "distinct", grouped=["group"]),
+        aggregate_entry("pairs", ["value", "other"], "distinct", grouped=["group"]),
+    ]
+
+    out = _apply_aggregations(df, aggregations, columns=columns)
+
+    assert out[["group", "values", "pairs"]].values.tolist() == [["a", 1, 2], ["b", 0, 0]]
 
 
 def test_apply_sort_mixed_ascending_and_descending():

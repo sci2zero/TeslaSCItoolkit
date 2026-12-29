@@ -18,7 +18,6 @@ from rapidfuzz import fuzz, utils
 
 from tesci.similarity import (
     MergeState,
-    _get_multi_stage_nums,
     _get_reference_column,
     _preprocess_data,
     assert_no_duplicate_columns,
@@ -102,22 +101,6 @@ def test_get_reference_column_finds_flagged_column():
 
 def test_get_reference_column_returns_none_when_absent():
     assert _get_reference_column([{"from_": "a", "into_": "a"}]) is None
-
-
-@pytest.mark.parametrize(
-    ("stage_keys", "expected"),
-    [
-        ({"columns": []}, 1),
-        ({"stage_1": {}}, 1),
-        ({"stage_1": {}, "stage_2": {}}, 2),
-        ({"stage_1": {}, "stage_2": {}, "stage_3": {}}, 3),
-    ],
-)
-def test_get_multi_stage_nums(stage_keys, expected):
-    class _Config:
-        content = {"join": {"similarity_config": {"merge": stage_keys}}}
-
-    assert _get_multi_stage_nums(_Config()) == expected
 
 
 def test_assert_no_duplicate_columns_passes_when_unique():
